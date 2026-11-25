@@ -140,3 +140,13 @@ class TestTrailingQuoteJunk:
     ])
     def test_unpaired_trailing_quote_is_stripped(self, tmp_path, path, code, expected):
         assert Workspace(tmp_path).write(path, code) == expected
+
+
+class TestEscapeHeuristicsOnValidPython:
+    def test_fstring_placeholder_before_import_is_not_corruption(self, tmp_path):
+        code = 'import os\nos.environ["DB"] = f"sqlite:///{path}"\n\nimport pytest\n'
+        assert Workspace(tmp_path).write("backend/tests/test_x.py", code) == code
+
+    def test_leaked_json_in_unparseable_python_is_still_refused(self, tmp_path):
+        code = 'x = foo(1)"\nimport os\n'
+        assert Workspace(tmp_path).write("backend/x.py", code) is None

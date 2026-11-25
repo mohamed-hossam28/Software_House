@@ -195,8 +195,13 @@ def detect_corruption(code: str, filepath: str) -> list[dict]:
                 ),
             })
 
+    # Checks 2 and 3 are text heuristics; valid Python can match them
+    # (f"sqlite:///{path}" followed by an import line). Leaked JSON breaks
+    # parsing, so a Python file that parses is not scanned for them.
+    scan_escapes = not (filepath.lower().endswith(".py") and _parses_as_python(code))
+
     # 2. JSON-escape leakage: closing bracket glued to a quote before source keywords.
-    for m in _QUOTE_BEFORE_CODE_RE.finditer(code):
+    for m in _QUOTE_BEFORE_CODE_RE.finditer(code if scan_escapes else ""):
         findings.append({
             "type": "FILE_CORRUPTION",
             "filepath": filepath,
@@ -211,7 +216,7 @@ def detect_corruption(code: str, filepath: str) -> list[dict]:
         break
 
     # 3. Literal backslash-n before source keywords (escaped JSON written raw).
-    for m in _BACKSLASH_N_BEFORE_CODE_RE.finditer(code):
+    for m in _BACKSLASH_N_BEFORE_CODE_RE.finditer(code if scan_escapes else ""):
         findings.append({
             "type": "FILE_CORRUPTION",
             "filepath": filepath,
