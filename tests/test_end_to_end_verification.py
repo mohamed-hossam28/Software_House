@@ -220,7 +220,7 @@ def test_database_agent_synthesizes_the_connection_module_without_the_llm(
     session_path = "output/backend/db/session.py"
     on_disk = (tmp_path / session_path).read_text(encoding="utf-8")
     assert session_path not in _asked(database)
-    assert 'os.environ["DATABASE_URL"]' in on_disk
+    assert 'os.environ.get("DATABASE_URL"' in on_disk
     assert "def get_db" in on_disk
     assert state.code_manifest.files[session_path].written
     assert state.generated_code.database[session_path] == on_disk

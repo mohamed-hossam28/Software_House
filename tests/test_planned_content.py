@@ -80,7 +80,7 @@ def test_planning_gives_the_connection_module_planned_content_from_the_persisten
 
     content = manifest["output/backend/db/session.py"].planned_content
     assert content is not None
-    assert 'os.environ["DATABASE_URL"]' in content
+    assert 'os.environ.get("DATABASE_URL"' in content
     assert "['app.models.todo']" in content, "create-all imports the planned model modules"
 
 

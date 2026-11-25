@@ -63,7 +63,7 @@ def test_unknown_database_raises_instead_of_falling_back_to_sqlite(database_tech
         build_persistence_contract(database_tech)
 
 
-def test_contract_has_exactly_the_nine_fields():
+def test_contract_has_exactly_the_ten_fields():
     contract = build_persistence_contract("PostgreSQL 16")
 
     assert set(contract.model_dump()) == {
@@ -76,6 +76,7 @@ def test_contract_has_exactly_the_nine_fields():
         "db_url_env_var",
         "connection_module",
         "init_command",
+        "default_url",
     }
 
 
@@ -111,20 +112,20 @@ def test_env_example_matches_the_contracts_database(database_tech, url_scheme):
 
 # ── Connection module synthesizer (ticket #14) ────────────────────────────────
 
-def _exec_module(source: str, monkeypatch, database_url: str) -> dict:
+def _exec_module(source: str, monkeypatch, database_url: str, backend_root) -> dict:
     monkeypatch.setenv("DATABASE_URL", database_url)
-    namespace: dict = {"__name__": "db.session"}
+    namespace: dict = {"__name__": "db.session", "__file__": str(backend_root / "db" / "session.py")}
     exec(compile(source, "db/session.py", "exec"), namespace)
     return namespace
 
 
-def test_connection_module_session_dependency_yields_a_working_session(monkeypatch):
+def test_connection_module_session_dependency_yields_a_working_session(monkeypatch, tmp_path):
     from sqlalchemy import text
 
     from core.state import build_connection_module
 
     source = build_connection_module(build_persistence_contract("SQLite 3"), model_modules=[])
-    module = _exec_module(source, monkeypatch, "sqlite://")
+    module = _exec_module(source, monkeypatch, "sqlite://", tmp_path)
 
     sessions = module["get_db"]()
     db = next(sessions)
@@ -134,14 +135,94 @@ def test_connection_module_session_dependency_yields_a_working_session(monkeypat
 
 
 @pytest.mark.parametrize("database_tech", ["PostgreSQL 16", "MySQL 8", "SQLite 3"])
-def test_connection_module_hardcodes_no_host_database_or_credentials(database_tech):
+def test_connection_module_hardcodes_no_url_but_the_contracts_default(database_tech):
     from core.state import build_connection_module
 
-    source = build_connection_module(build_persistence_contract(database_tech), model_modules=["models.todo"])
+    contract = build_persistence_contract(database_tech)
+    source = build_connection_module(contract, model_modules=["models.todo"])
 
-    assert 'os.environ["DATABASE_URL"]' in source
+    assert "DATABASE_URL" in source
+    remainder = source.replace(contract.default_url, "")
     for leaked in ("://", "localhost", "127.0.0.1", "@", "password", "change-me"):
-        assert leaked not in source
+        assert leaked not in remainder
+
+
+@pytest.mark.parametrize("database_tech", list(DB_ORM_MAP))
+def test_contract_default_url_is_the_env_example_url(database_tech):
+    from core.state import build_env_example
+
+    contract = build_persistence_contract(database_tech)
+
+    assert f"DATABASE_URL={contract.default_url}" in build_env_example(contract).splitlines()
+
+
+# ── Connection module: .env loading and the URL fallback (ticket #50) ─────────
+
+#: Prints the URL the connection module resolved, from the backend root.
+_PRINT_URL = "import db.session as s; print(s.DATABASE_URL)"
+
+
+def _backend_root(tmp_path, database_tech: str):
+    """Lay out a backend root holding only the synthesized connection module."""
+    from core.state import build_connection_module
+
+    contract = build_persistence_contract(database_tech)
+    module_path = tmp_path / contract.connection_module
+    module_path.parent.mkdir(parents=True)
+    (module_path.parent / "__init__.py").write_text("")
+    module_path.write_text(build_connection_module(contract, model_modules=[]), encoding="utf-8")
+    return contract
+
+
+def _resolved_url(cwd, env_overrides: dict, block_dotenv: bool = False) -> str:
+    env = {k: v for k, v in os.environ.items() if k != "DATABASE_URL"}
+    env.update(env_overrides)
+    probe = _PRINT_URL
+    if block_dotenv:
+        probe = "import sys; sys.modules['dotenv'] = None; " + probe
+    result = subprocess.run([sys.executable, "-c", probe], cwd=cwd, env=env,
+                            capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    return result.stdout.strip()
+
+
+def test_connection_module_falls_back_to_the_contracts_default_url(tmp_path):
+    # SQLite only: the other databases' drivers are not installed in the suite.
+    contract = _backend_root(tmp_path, "SQLite 3")
+
+    assert _resolved_url(tmp_path, {}) == contract.default_url
+
+
+def test_connection_module_loads_database_url_from_the_backend_env_file(tmp_path):
+    _backend_root(tmp_path, "SQLite 3")
+    (tmp_path / ".env").write_text("DATABASE_URL=sqlite:///./from-dotenv.db\n", encoding="utf-8")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+
+    # Run from another directory: the .env beside the backend root is still found.
+    env = {"PYTHONPATH": str(tmp_path)}
+    assert _resolved_url(elsewhere, env) == "sqlite:///./from-dotenv.db"
+
+
+def test_explicit_database_url_wins_over_the_env_file_and_the_default(tmp_path):
+    _backend_root(tmp_path, "SQLite 3")
+    (tmp_path / ".env").write_text("DATABASE_URL=sqlite:///./from-dotenv.db\n", encoding="utf-8")
+
+    assert _resolved_url(tmp_path, {"DATABASE_URL": "sqlite:///./explicit.db"}) == "sqlite:///./explicit.db"
+
+
+def test_connection_module_imports_without_python_dotenv(tmp_path):
+    contract = _backend_root(tmp_path, "SQLite 3")
+    (tmp_path / ".env").write_text("DATABASE_URL=sqlite:///./from-dotenv.db\n", encoding="utf-8")
+
+    assert _resolved_url(tmp_path, {}, block_dotenv=True) == contract.default_url
+
+
+def test_mongodb_connection_module_falls_back_to_the_contracts_default_url(tmp_path):
+    pytest.importorskip("motor")
+    contract = _backend_root(tmp_path, "MongoDB 7")
+
+    assert _resolved_url(tmp_path, {}) == contract.default_url
 
 
 #: Minimal SQLAlchemy model module, shared with the end-to-end suite.
@@ -214,7 +295,7 @@ def test_mongodb_connection_module_uses_motor_not_sqlalchemy():
     assert "motor.motor_asyncio" in imported
     assert not any(m.startswith("sqlalchemy") for m in imported if m)
     assert {"engine", "SessionLocal", "get_db"} <= defined
-    assert 'os.environ["DATABASE_URL"]' in source
+    assert "DATABASE_URL" in source
 
 
 # ── Contract rendering + persistence mandate (ticket #16) ─────────────────────

@@ -275,7 +275,8 @@ class ProjectStatus(str, Enum):
 #:   dialect       — sqlglot dialect name; None for non-SQL databases
 #:   model_dir     — where ORM model files live, relative to the backend Layer root
 #:   migration_dir — empty: Alembic is gone, the ORM creates the schema
-#:   example_url   — placeholder DB URL for `.env.example` (never real secrets)
+#:   example_url   — placeholder DB URL: the contract's default URL, written to
+#:                   `.env.example` and used when DATABASE_URL is unset (never real secrets)
 DB_ORM_MAP: dict[str, dict[str, Optional[str]]] = {
     "PostgreSQL": {"orm": "SQLAlchemy", "dialect": "postgres", "model_dir": "app/models/", "migration_dir": "",
                    "example_url": "postgresql://app:change-me@localhost:5432/app"},
@@ -318,6 +319,7 @@ class PersistenceContract(BaseModel):
     db_url_env_var:    str             # canonical env var every artifact reads the DB URL from
     connection_module: str             # path relative to the backend root
     init_command:      str             # run once before serving
+    default_url:       str             # placeholder DB URL used when the env var is unset
 
 
 #: Canonical DB URL env var — every artifact that reads the DB URL uses this name.
@@ -364,6 +366,7 @@ def build_persistence_contract(database_tech: str) -> PersistenceContract:
         db_url_env_var=DB_URL_ENV_VAR,
         connection_module=CONNECTION_MODULE,
         init_command=init_command,
+        default_url=mapping["example_url"],
     )
 
 
@@ -373,11 +376,32 @@ def build_env_example(contract: PersistenceContract) -> str:
     Declares the contract's canonical DB URL variable with the example URL of
     the contract's database.
     """
-    example_url = DB_ORM_MAP[contract.database]["example_url"]
     return (
         "# Copy to .env and fill in real values. Never commit real secrets.\n"
-        f"{contract.db_url_env_var}={example_url}\n"
+        f"{contract.db_url_env_var}={contract.default_url}\n"
     )
+
+
+def _database_url_source(contract: PersistenceContract) -> str:
+    """Connection-module lines resolving DATABASE_URL.
+
+    Loads the `.env` in the backend root when python-dotenv is importable (an
+    explicit environment variable still wins), then falls back to the
+    contract's default URL when the variable is unset.
+    """
+    # parents[n] of the connection module is the backend root.
+    up = len(contract.connection_module.split("/")) - 1
+    return f'''import os
+from pathlib import Path
+
+try:
+    from dotenv import load_dotenv
+except ImportError:  # python-dotenv is optional
+    pass
+else:
+    load_dotenv(Path(__file__).resolve().parents[{up}] / ".env")
+
+DATABASE_URL = os.environ.get("{contract.db_url_env_var}", "{contract.default_url}")'''
 
 
 def _build_motor_connection_module(contract: PersistenceContract) -> str:
@@ -387,11 +411,9 @@ def _build_motor_connection_module(contract: PersistenceContract) -> str:
 DB connection module - synthesized from the persistence contract ({contract.orm}).
 Generated deterministically; do not hand-edit. Reads the URL from ${env_var}.
 """
-import os
+{_database_url_source(contract)}
 
 from motor.motor_asyncio import AsyncIOMotorClient
-
-DATABASE_URL = os.environ["{env_var}"]
 
 engine = AsyncIOMotorClient(DATABASE_URL)
 
@@ -413,8 +435,9 @@ def build_connection_module(
     """Deterministic source of the DB connection module (contract.connection_module).
 
     Defines CONNECTION_MODULE_EXPORTS — engine, session factory, session
-    dependency — and reads the DB URL from the contract's env var only, so no
-    host, database name or credentials are ever hardcoded.
+    dependency — and reads the DB URL from the contract's env var, loading the
+    backend's `.env` when python-dotenv is available. The contract's default
+    URL is the only URL it hardcodes, used when the variable is unset.
     """
     env_var = contract.db_url_env_var
     if contract.orm != "SQLAlchemy":
@@ -448,12 +471,10 @@ if __name__ == "__main__":
 DB connection module - synthesized from the persistence contract ({contract.orm}).
 Generated deterministically; do not hand-edit. Reads the URL from ${env_var}.
 """
-import os
+{_database_url_source(contract)}
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
-
-DATABASE_URL = os.environ["{env_var}"]
 
 # SQLite connections are shared across FastAPI's threadpool.
 _connect_args = {{"check_same_thread": False}} if DATABASE_URL.startswith("sqlite") else {{}}

@@ -272,12 +272,19 @@ def _check_third_party(
     index: ModuleIndex,
     declared: set[str] | None,
 ) -> list[StaticFinding]:
-    """Error on third-party top-level imports missing from requirements.txt. None = skip."""
+    """Error on third-party top-level imports missing from requirements.txt. None = skip.
+
+    Optional imports — inside a `try` whose handler catches ImportError — need
+    no declaration: the module runs without them.
+    """
     if declared is None:
         return []
+    optional = _optional_imports(tree)
     findings: list[StaticFinding] = []
     seen: set[str] = set()
     for node in ast.walk(tree):
+        if node in optional:
+            continue
         import_roots: list[str] = []
         if isinstance(node, ast.Import):
             import_roots = [alias.name.split(".")[0] for alias in node.names]
@@ -303,6 +310,30 @@ def _check_third_party(
                 message=f"Third-party import '{root}' is not listed in requirements.txt",
             ))
     return findings
+
+
+_IMPORT_ERRORS = {"ImportError", "ModuleNotFoundError"}
+
+
+def _optional_imports(tree: ast.Module) -> set[ast.AST]:
+    """Import nodes in the body of a `try` with an ImportError / ModuleNotFoundError handler."""
+    optional: set[ast.AST] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Try) or not any(_catches_import_error(h) for h in node.handlers):
+            continue
+        for stmt in node.body:
+            optional.update(n for n in ast.walk(stmt) if isinstance(n, (ast.Import, ast.ImportFrom)))
+    return optional
+
+
+def _catches_import_error(handler: ast.ExceptHandler) -> bool:
+    if handler.type is None:
+        return False
+    types = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
+    return any(
+        (t.id if isinstance(t, ast.Name) else t.attr if isinstance(t, ast.Attribute) else "") in _IMPORT_ERRORS
+        for t in types
+    )
 
 
 def _check_manifest_written(files: dict[str, str], manifest: Any) -> list[StaticFinding]:
