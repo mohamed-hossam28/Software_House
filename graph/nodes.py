@@ -23,7 +23,7 @@ from agents.docs import DocsAgent
 
 # Import core state and statuses
 from core.state import ProjectState, ProjectStatus, diff_state, final_status
-from core.config import settings
+from core.config import default_model_for, settings
 from core.workspace import Workspace
 from providers.llm.base import BaseLLMProvider
 
@@ -39,7 +39,20 @@ def _state_from_dict(state: dict | ProjectState) -> ProjectState:
     return ProjectState(**state)
 
 
-# ── Node Definitions ─────────────────────────────────────────────────────────
+def _model_for(agent: str, provider: BaseLLMProvider | str, model: str | None) -> str:
+    """
+    The model *agent* sends to *provider*: *model* if given; otherwise the one
+    settings resolve for the agent when *provider* is the agent's configured
+    provider, else that provider's own default ("" for a provider instance,
+    which then uses its own default).
+    """
+    if model:
+        return model
+    if not isinstance(provider, str):
+        return ""
+    llm = settings.agent_llm(agent)
+    return llm.model if llm.provider == provider.lower().strip() else default_model_for(provider)
+
 
 # ── Node Definitions ─────────────────────────────────────────────────────────
 
@@ -48,7 +61,7 @@ def make_requirements_node(provider: BaseLLMProvider | str, model: str | None = 
     Requirements node: runs the RequirementsAgent to generate the SRS.
     Receives full state dict, returns only changed fields as dict.
     """
-    model, max_tokens = model or settings.agent_llm("requirements").model, settings.req_max_tokens
+    model, max_tokens = _model_for("requirements", provider, model), settings.req_max_tokens
     retries, backoff = settings.default_retries, settings.default_backoff
 
     def requirements_node(state: dict) -> dict:
@@ -135,7 +148,7 @@ def make_architecture_node(provider: BaseLLMProvider | str, model: str | None = 
     Architecture node: runs the ArchitectureAgent to generate design specs and API contracts.
     Receives full state dict, returns only changed fields as dict.
     """
-    model, max_tokens = model or settings.agent_llm("architecture").model, settings.arch_max_tokens
+    model, max_tokens = _model_for("architecture", provider, model), settings.arch_max_tokens
     retries, backoff = settings.default_retries, settings.default_backoff
 
     def architecture_node(state: dict) -> dict:
@@ -158,7 +171,7 @@ def make_planner_node(provider: BaseLLMProvider | str, model: str | None = None)
     Planner node: runs the PlannerAgent to decompose the design into prioritized files and tasks.
     Receives full state dict, returns only changed fields as dict.
     """
-    model, max_tokens = model or settings.agent_llm("planner").model, settings.planner_max_tokens
+    model, max_tokens = _model_for("planner", provider, model), settings.planner_max_tokens
     retries, backoff = settings.default_retries, settings.default_backoff
 
     def planner_node(state: dict) -> dict:
@@ -202,7 +215,7 @@ def make_database_node(
     provider: BaseLLMProvider | str, workspace: Workspace, model: str | None = None,
 ) -> Callable[[dict], dict]:
     """Database node: runs the DatabaseAgent to generate SQL and schema structures."""
-    model = model or settings.agent_llm("database").model
+    model = _model_for("database", provider, model)
     return _make_coding_node(DatabaseAgent, provider, model, settings.db_max_tokens, workspace)
 
 
@@ -210,7 +223,7 @@ def make_backend_node(
     provider: BaseLLMProvider | str, workspace: Workspace, model: str | None = None,
 ) -> Callable[[dict], dict]:
     """Backend node: runs the BackendAgent to generate backend endpoint logic."""
-    model = model or settings.agent_llm("backend").model
+    model = _model_for("backend", provider, model)
     return _make_coding_node(BackendAgent, provider, model, settings.be_max_tokens, workspace)
 
 
@@ -218,7 +231,7 @@ def make_frontend_node(
     provider: BaseLLMProvider | str, workspace: Workspace, model: str | None = None,
 ) -> Callable[[dict], dict]:
     """Frontend node: runs the FrontendAgent to generate user interface components and styling."""
-    model = model or settings.agent_llm("frontend").model
+    model = _model_for("frontend", provider, model)
     return _make_coding_node(FrontendAgent, provider, model, settings.fe_max_tokens, workspace)
 
 
@@ -231,7 +244,7 @@ def make_integration_node(
     records the verdict in state.static_checks. Error-level findings flow into
     the state error list. Returns only changed fields as dict.
     """
-    model = model or settings.agent_llm("integration").model
+    model = _model_for("integration", provider, model)
     retries, backoff = settings.default_retries, settings.default_backoff
 
     def integration_node(state: dict) -> dict:
@@ -255,7 +268,7 @@ def make_docs_node(
     Docs node: runs the DocsAgent after Integration, writing the README from
     the final, repaired files through *workspace* with the backend coding prompt.
     """
-    model = model or settings.agent_llm("docs").model
+    model = _model_for("docs", provider, model)
     return _make_coding_node(DocsAgent, provider, model, settings.be_max_tokens, workspace)
 
 

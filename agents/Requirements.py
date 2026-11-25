@@ -1,5 +1,5 @@
 import logging
-from .base import BaseAgent, DEFAULT_MODEL, DEFAULT_MAX_TOKENS, DEFAULT_RETRIES, DEFAULT_BACKOFF
+from .base import BaseAgent, DEFAULT_MAX_TOKENS, DEFAULT_RETRIES, DEFAULT_BACKOFF
 from agents.utils import as_list
 from providers.llm.base import BaseLLMProvider
 from core.state import ProjectState, SRSData
@@ -70,7 +70,7 @@ exactly what was inferred.
 class RequirementsAgent(BaseAgent):
     def __init__(
         self,
-        model: str = DEFAULT_MODEL,
+        model: str | None = None,
         max_tokens: int = DEFAULT_MAX_TOKENS,
         max_retries: int = DEFAULT_RETRIES,
         retries: int | None = None,

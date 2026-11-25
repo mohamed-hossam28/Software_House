@@ -10,7 +10,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from core.config import settings
+from core.config import default_model_for, settings
 from core.state import ProjectState
 from core.workspace import Workspace
 from graph.nodes import (
@@ -35,7 +35,7 @@ class AgentProviders:
     One LLM provider per agent: a provider instance, or a provider name the
     agent resolves through the LLM factory when it is constructed, plus the
     model each agent sends to it (*models*, by agent name). An agent missing
-    from *models* uses the model settings resolve for it.
+    from *models* uses its provider's own default model.
     """
     requirements: BaseLLMProvider | str
     architecture: BaseLLMProvider | str
@@ -58,9 +58,16 @@ class AgentProviders:
             models={agent: llm.model for agent, llm in llms.items()},
         )
 
-    def model_for(self, agent: str) -> str:
-        """The model *agent* sends to its provider."""
-        return self.models.get(agent) or settings.agent_llm(agent).model
+    def model_for(self, agent: str) -> str | None:
+        """
+        The model *agent* sends to its provider: its entry in *models*, or else
+        its provider's own default — by name for a provider name, and None for
+        a provider instance, which then keeps its own default.
+        """
+        if self.models.get(agent):
+            return self.models[agent]
+        provider = getattr(self, agent)
+        return default_model_for(provider) if isinstance(provider, str) else None
 
 
 def build_graph(

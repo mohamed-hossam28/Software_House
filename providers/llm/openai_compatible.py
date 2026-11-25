@@ -11,43 +11,44 @@ Adding a provider = adding one spec entry; no new file.
 import os
 from typing import Any, Callable, Optional
 
+from core.config import PROVIDER_DEFAULT_MODELS
 from providers.llm.base import BaseLLMProvider, LLMResponse
 
 PROVIDER_SPECS: dict[str, dict[str, Any]] = {
     "open_router": {
         "base_url": "https://openrouter.ai/api/v1",
         "env_keys": ["OPENAI_API_KEY", "open_router_api"],
-        "default_model": "openai/gpt-oss-120b:free",
+        "default_model": PROVIDER_DEFAULT_MODELS["open_router"],
         "aliases": {"open_router", "openrouter"},
     },
     "orca_router": {
         "base_url": "https://api.orcarouter.ai/v1",
         "env_keys": ["orca_router_api"],
-        "default_model": "qwen/qwen3.8-27b-free",
+        "default_model": PROVIDER_DEFAULT_MODELS["orca_router"],
         "aliases": {"orca_router"},
     },
     "token_router": {
         "base_url": "https://api.tokenrouter.com/v1",
         "env_keys": ["token_router_api"],
-        "default_model": "deepseek/deepseek-v4-pro-0813-free",
+        "default_model": PROVIDER_DEFAULT_MODELS["token_router"],
         "aliases": {"token_router"},
     },
     "nara": {
         "base_url": "https://router.bynara.id/v1",
         "env_keys": ["NARA_API_KEY", "nara_api"],
-        "default_model": "deepseek-3.2",
+        "default_model": PROVIDER_DEFAULT_MODELS["nara"],
         "aliases": {"nara"},
     },
     "apinex": {
         "base_url": "https://api.apinex.bond/v1",
         "env_keys": ["APINEX_API_KEY", "apinex_api"],
-        "default_model": "free/glm-5.3-flash",
+        "default_model": PROVIDER_DEFAULT_MODELS["apinex"],
         "aliases": {"apinex"},
     },
     "agent_router": {
         "base_url": "https://agentrouter.org/v1",
         "env_keys": ["AGENT_ROUTER_API_KEY", "AGENTROUTER_API_KEY", "agent_router_api"],
-        "default_model": "gpt-5.6-sol",
+        "default_model": PROVIDER_DEFAULT_MODELS["agent_router"],
         "aliases": {"agent_router", "agentrouter"},
         # The gateway only accepts coding-CLI clients (User-Agent allowlist);
         # the OpenAI SDK's default UA is rejected with 401 unauthorized_client_error.
@@ -87,10 +88,9 @@ class OpenAICompatibleProvider(BaseLLMProvider):
         self._endpoint = endpoint
 
         from core.config import settings
-        default_provider = settings.default_provider.lower().strip()
         key = (
             api_key
-            or (settings.api_key if default_provider in self._aliases else None)
+            or settings.api_key_for(provider_name)
             or next((os.environ[k] for k in self._env_keys if os.environ.get(k)), None)
         )
         default_headers = {"User-Agent": user_agent} if user_agent else None

@@ -18,6 +18,7 @@ import subprocess
 import tempfile
 from typing import Callable, Optional
 
+from core.config import PROVIDER_DEFAULT_MODELS
 from providers.llm.base import BaseLLMProvider, LLMResponse
 from providers.llm.cli_runner import CLIProviderError, run_cli
 
@@ -58,12 +59,13 @@ class ClaudeCodeProvider(BaseLLMProvider):
         self,
         system_prompt: str,
         user_message:  str,
-        model:         str   = "sonnet",
+        model:         str   = "",
         max_tokens:    int   = 8192,
         temperature:   float = 0.2,
         stream:        bool  = False,
         chunk_callback: Optional[Callable[[str], None]] = None,
     ) -> LLMResponse:
+        model = model or PROVIDER_DEFAULT_MODELS["claude_code"]
         # max_tokens and temperature have no CLI equivalent and are ignored.
         with tempfile.TemporaryDirectory(prefix="claude_code_llm_") as workdir:
             prompt_file = os.path.join(workdir, "system_prompt.txt")
