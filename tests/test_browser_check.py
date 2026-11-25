@@ -79,6 +79,131 @@ def test_the_playwright_probe_is_unavailable_rather_than_failing_without_playwri
         PlaywrightProbe().load("http://127.0.0.1:1/")
 
 
+# ── PlaywrightProbe against a fake playwright module ─────────────────────────
+
+class FakePlaywrightError(Exception):
+    pass
+
+
+class FakeFrame:
+    def __init__(self, parent=None):
+        self.parent_frame = parent
+
+
+class FakeRequest:
+    def __init__(self, url, failure, frame, navigation=True):
+        self.url, self.method, self.failure, self.frame = url, "GET", failure, frame
+        self._navigation = navigation
+
+    def is_navigation_request(self):
+        return self._navigation
+
+
+class FakePage:
+    def __init__(self, fake):
+        self.fake = fake
+        self.handlers = {}
+        self.main_frame = FakeFrame()
+
+    def on(self, event, handler):
+        self.handlers[event] = handler
+
+    def set_default_timeout(self, timeout):
+        self.fake.calls.append(("set_default_timeout", timeout))
+
+    def goto(self, url, **kwargs):
+        self.fake.calls.append(("goto", kwargs.get("timeout")))
+        if self.fake.goto_fails:
+            self.handlers["requestfailed"](FakeRequest(url, "net::ERR_CONNECTION_REFUSED", self.main_frame))
+            raise FakePlaywrightError(f"page.goto: net::ERR_CONNECTION_REFUSED at {url}")
+
+    def wait_for_load_state(self, state, timeout=None):
+        self.fake.calls.append(("wait_for_load_state", timeout))
+
+
+class FakeBrowser:
+    def __init__(self, fake):
+        self.fake = fake
+
+    def new_page(self):
+        return FakePage(self.fake)
+
+    def close(self):
+        self.fake.calls.append(("close",))
+
+
+class FakePlaywright:
+    """Stands in for the `playwright.sync_api` module; scripts one page load."""
+
+    def __init__(self, enter_error=None, goto_fails=False):
+        self.enter_error = enter_error      # raised entering sync_playwright()
+        self.goto_fails = goto_fails
+        self.calls = []
+        fake = self
+
+        class Chromium:
+            def launch(self, **kwargs):
+                fake.calls.append(("launch", kwargs))
+                return FakeBrowser(fake)
+
+        class Manager:
+            chromium = Chromium()
+
+            def __enter__(self):
+                if fake.enter_error:
+                    raise fake.enter_error
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        self.manager = Manager
+
+
+@pytest.fixture
+def fake_playwright(monkeypatch):
+    import sys
+    import types
+
+    def install(**kwargs):
+        fake = FakePlaywright(**kwargs)
+        module = types.ModuleType("playwright.sync_api")
+        module.Error = FakePlaywrightError
+        module.sync_playwright = lambda: fake.manager()
+        monkeypatch.setitem(sys.modules, "playwright", types.ModuleType("playwright"))
+        monkeypatch.setitem(sys.modules, "playwright.sync_api", module)
+        return fake
+
+    return install
+
+
+def test_starting_playwright_inside_an_asyncio_loop_makes_the_browser_unavailable(fake_playwright):
+    fake_playwright(enter_error=FakePlaywrightError(
+        "It looks like you are using Playwright Sync API inside the asyncio loop."))
+
+    with pytest.raises(BrowserUnavailable, match="asyncio loop"):
+        PlaywrightProbe().load("http://app/")
+
+
+def test_a_failed_page_load_is_recorded_once(fake_playwright):
+    fake_playwright(goto_fails=True)
+
+    result = PlaywrightProbe().load("http://app/")
+
+    assert result.failed_requests == ["GET http://app/: net::ERR_CONNECTION_REFUSED"]
+
+
+def test_the_browser_launch_and_every_page_operation_are_bounded_by_the_probe_timeout(fake_playwright):
+    fake = fake_playwright()
+
+    PlaywrightProbe(timeout=5.0).load("http://app/")
+
+    assert ("launch", {"headless": True, "timeout": 5000.0}) in fake.calls
+    assert ("set_default_timeout", 5000.0) in fake.calls
+    idle = [c for c in fake.calls if c[0] == "wait_for_load_state"]
+    assert 0 < idle[0][1] <= 5000.0
+
+
 # ── In Runtime verification ──────────────────────────────────────────────────
 
 @pytest.fixture

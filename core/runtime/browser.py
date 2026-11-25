@@ -10,6 +10,8 @@ and the browser Smoke check is skipped with that reason rather than failed.
 """
 from __future__ import annotations
 
+import time
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import Protocol, runtime_checkable
 
@@ -20,6 +22,8 @@ PAGE_LOAD_TIMEOUT = 30.0
 IGNORED_PATHS = ("/favicon.ico",)
 
 #: Chromium's console echo of a failed response, already reported as a bad response.
+#: This pins Chromium's English wording; another browser or locale would echo it
+#: differently and the failure would then also show up as a console.error.
 RESOURCE_ERROR_PREFIX = "Failed to load resource"
 
 PLAYWRIGHT_MISSING = (
@@ -79,30 +83,46 @@ class PlaywrightProbe:
 
         result = ProbeResult()
         timeout_ms = self.timeout * 1000
-        with sync_playwright() as playwright:
+        with ExitStack() as stack:
             try:
-                browser = playwright.chromium.launch(headless=True)
+                # Starting the sync API raises inside a running asyncio loop; that is
+                # this host's limit, not an app bug, so the check is skipped.
+                playwright = stack.enter_context(sync_playwright())
+            except PlaywrightError as exc:
+                raise BrowserUnavailable(f"Playwright could not be started: {_first_line(exc)}") from None
+            try:
+                browser = playwright.chromium.launch(headless=True, timeout=timeout_ms)
             except PlaywrightError as exc:
                 raise BrowserUnavailable(
                     f"headless Chromium could not be launched (python -m playwright install chromium): {_first_line(exc)}"
                 ) from None
+            stack.callback(browser.close)
+            deadline = time.monotonic() + self.timeout
+            page = browser.new_page()
+            page.set_default_timeout(timeout_ms)
+            navigation_failed: list[bool] = []
+
+            def on_request_failed(request) -> None:
+                _request_failed(request, result)
+                if request.is_navigation_request() and request.frame.parent_frame is None:
+                    navigation_failed.append(True)
+
+            page.on("pageerror", lambda error: result.js_errors.append(str(error)))
+            page.on("console", lambda msg: _console(msg, result))
+            page.on("requestfailed", on_request_failed)
+            page.on("response", lambda response: _response(response, result))
             try:
-                page = browser.new_page()
-                page.on("pageerror", lambda error: result.js_errors.append(str(error)))
-                page.on("console", lambda msg: _console(msg, result))
-                page.on("requestfailed", lambda request: _request_failed(request, result))
-                page.on("response", lambda response: _response(response, result))
-                try:
-                    page.goto(url, wait_until="load", timeout=timeout_ms)
-                except PlaywrightError as exc:
+                page.goto(url, wait_until="load", timeout=timeout_ms)
+            except PlaywrightError as exc:
+                if not navigation_failed:   # else requestfailed already recorded this failure
                     result.failed_requests.append(f"GET {url}: {_first_line(exc)}")
-                    return result
-                try:
-                    page.wait_for_load_state("networkidle", timeout=timeout_ms)
-                except PlaywrightError:
-                    pass  # a page that keeps polling never goes idle; what loaded so far counts
-            finally:
-                browser.close()
+                return result
+            remaining_ms = (deadline - time.monotonic()) * 1000
+            try:
+                # 0 means "no timeout" to Playwright, so keep at least 1 ms.
+                page.wait_for_load_state("networkidle", timeout=max(remaining_ms, 1))
+            except PlaywrightError:
+                pass  # a page that keeps polling never goes idle; what loaded so far counts
         return result
 
 
@@ -118,6 +138,8 @@ def _ignored(url: str) -> bool:
 
 
 def _console(message, result: ProbeResult) -> None:
+    # console.error counts as a JS error on purpose: the spec fails the page on any
+    # JS error, and frameworks often catch exceptions and log them via console.error.
     if message.type == "error" and not message.text.startswith(RESOURCE_ERROR_PREFIX):
         result.js_errors.append(f"console.error: {message.text}")
 
