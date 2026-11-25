@@ -262,3 +262,176 @@ class TestRunAllChecksIntegration:
         ]
         findings = run_all_checks(files, None, architecture=make_architecture(contracts))
         assert findings == []
+
+
+API_CLIENT_CLASS = '''\
+const API_BASE = "/api";
+
+class TodoApi {
+  async request(path, options = {}) {
+    const response = await fetch(`${API_BASE}${path}`, {
+      headers: { "Content-Type": "application/json" },
+      ...options,
+    });
+    return response.json();
+  }
+
+  list() { return this.request("/todos"); }
+  count() { return this.request("/todos/count"); }
+  create(todo) {
+    return this.request("/todos", { method: "POST", body: JSON.stringify(todo) });
+  }
+  remove(id) { return this.request(`/todos/${id}`, { method: "DELETE" }); }
+}
+'''
+
+
+def _url_findings(files, contracts=()):
+    findings = check_javascript(files, None, make_architecture(list(contracts)))
+    return [f for f in findings if f.check == "js_urls"]
+
+
+class TestRequestHelperCalls:
+    def test_helper_calls_matching_routes_are_clean(self):
+        files = {
+            "output/src/main.py": (
+                '@app.get("/todos")\ndef a(): ...\n'
+                '@app.get("/todos/count")\ndef b(): ...\n'
+                '@app.post("/todos")\ndef c(): ...\n'
+                '@app.delete("/todos/{todo_id}")\ndef d(): ...\n'
+            ),
+            "output/static/api.js": API_CLIENT_CLASS,
+        }
+        assert _url_findings(files) == []
+
+    def test_helper_call_with_no_route_is_reported_with_its_path(self):
+        files = {
+            "output/src/main.py": (
+                '@app.get("/todos")\ndef a(): ...\n'
+                '@app.post("/todos")\ndef c(): ...\n'
+                '@app.delete("/todos/{todo_id}")\ndef d(): ...\n'
+            ),
+            "output/static/api.js": API_CLIENT_CLASS,
+        }
+        findings = _url_findings(files)
+        assert len(findings) == 1
+        assert findings[0].severity == FindingSeverity.ERROR
+        assert "GET /todos/count" in findings[0].message
+        assert findings[0].file == "output/static/api.js"
+
+    def test_helper_call_method_comes_from_options_argument(self):
+        # only GET exists on /todos, so the helper's POST call is a method mismatch
+        files = {
+            "output/src/main.py": (
+                '@app.get("/todos")\ndef a(): ...\n'
+                '@app.get("/todos/count")\ndef b(): ...\n'
+                '@app.delete("/todos/{todo_id}")\ndef d(): ...\n'
+            ),
+            "output/static/api.js": API_CLIENT_CLASS,
+        }
+        findings = _url_findings(files)
+        assert len(findings) == 1
+        assert "POST /todos" in findings[0].message
+
+    def test_function_helper_with_method_parameter(self):
+        files = {
+            "output/src/main.py": '@app.get("/todos")\ndef a(): ...\n',
+            "output/static/app.js": (
+                "async function apiCall(method, path, body) {\n"
+                "  const res = await fetch(API_BASE + path, { method, body });\n"
+                "  return res.json();\n"
+                "}\n"
+                "apiCall('GET', '/todos');\n"
+                "apiCall('PATCH', '/todos/1', {});\n"
+            ),
+        }
+        findings = _url_findings(files)
+        assert len(findings) == 1
+        assert "PATCH /todos/1" in findings[0].message
+
+    def test_helper_defined_in_one_file_and_called_from_another(self):
+        files = {
+            "output/src/main.py": '@app.get("/todos")\ndef a(): ...\n',
+            "output/static/api.js": (
+                "export const request = (path, opts) => fetch(`${API_BASE}${path}`, opts);\n"
+            ),
+            "output/static/app.js": (
+                "import { request } from './api.js';\n"
+                "request('/todos');\n"
+                "request('/ghosts', { method: 'GET' });\n"
+            ),
+        }
+        findings = _url_findings(files)
+        assert len(findings) == 1
+        assert findings[0].file == "output/static/app.js"
+        assert "GET /ghosts" in findings[0].message
+
+    def test_helper_wrapping_another_helper(self):
+        files = {
+            "output/src/main.py": '@app.get("/todos")\ndef a(): ...\n',
+            "output/static/api.js": (
+                "const api = {\n"
+                "  request(path, options = {}) { return fetch(path, options); },\n"
+                "  post(path, data) {\n"
+                "    return this.request(path, { method: 'POST', body: data });\n"
+                "  },\n"
+                "};\n"
+                "api.request('/todos');\n"
+                "api.post('/todos', {});\n"
+            ),
+        }
+        findings = _url_findings(files)
+        assert len(findings) == 1
+        assert "POST /todos" in findings[0].message
+
+    def test_helper_building_its_url_in_a_local_variable(self):
+        files = {
+            "output/src/main.py": '@app.get("/todos")\ndef a(): ...\n',
+            "output/static/app.js": (
+                "async function request(path, options = {}) {\n"
+                "  const url = `${API_BASE}${path}`;\n"
+                "  const res = await fetch(url, { ...options });\n"
+                "  return res.json();\n"
+                "}\n"
+                "request('/todos');\n"
+                "request('/todos/count');\n"
+            ),
+        }
+        findings = _url_findings(files)
+        assert len(findings) == 1
+        assert "GET /todos/count" in findings[0].message
+
+    def test_path_parameter_is_not_mistaken_for_the_url(self):
+        files = {
+            "output/src/main.py": '@app.delete("/todos/{todo_id}")\ndef a(): ...\n',
+            "output/static/app.js": (
+                "function removeTodo(id) {\n"
+                "  return fetch(`/todos/${id}`, { method: 'DELETE' });\n"
+                "}\n"
+                "removeTodo('/ghosts');\n"
+            ),
+        }
+        assert _url_findings(files) == []
+
+    def test_function_calling_fetch_with_a_fixed_url_is_not_a_helper(self):
+        files = {
+            "output/src/main.py": '@app.get("/todos")\ndef a(): ...\n',
+            "output/static/app.js": (
+                "function load(path) { return fetch('/todos'); }\n"
+                "load('/not-a-url');\n"
+            ),
+        }
+        assert _url_findings(files) == []
+
+    def test_direct_fetch_still_reported_alongside_helpers(self):
+        files = {
+            "output/src/main.py": '@app.get("/todos")\ndef a(): ...\n',
+            "output/static/app.js": (
+                "const request = (path) => fetch(path);\n"
+                "fetch('/ghosts');\n"
+                "request('/todos');\n"
+            ),
+        }
+        findings = _url_findings(files)
+        assert len(findings) == 1
+        assert "GET /ghosts" in findings[0].message
