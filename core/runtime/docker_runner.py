@@ -27,6 +27,7 @@ from __future__ import annotations
 import atexit
 import logging
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -59,11 +60,16 @@ ENGINE_NOTICE_AFTER = 60.0
 ENGINE_GRACE_AFTER_NOTICE = 120.0
 #: Seconds between engine checks while waiting.
 ENGINE_POLL_INTERVAL = 2.0
+#: Seconds one `docker info` engine check may take, kept short so the waits above hold.
+ENGINE_PROBE_TIMEOUT = 5.0
 
 #: Seconds `start`/`restart` wait for the app to accept connections (or crash).
 #: The health Smoke check does the real `/health` polling afterwards.
 APP_STARTUP_TIMEOUT = 60.0
 APP_POLL_INTERVAL = 0.5
+#: Seconds a missing PID file right after launch is not yet a crash: `docker exec -d`
+#: returns before the start script has written it.
+APP_PID_GRACE = 2.0
 
 #: Seconds an image build may take.
 BUILD_TIMEOUT = 900.0
@@ -74,6 +80,15 @@ COMMAND_TIMEOUT = 60.0
 PIP_CACHE_VOLUME = "software-house-pip-cache"
 #: Label on every container the runner creates.
 LABEL = "software-house.runtime=1"
+
+#: The environment variable the database URL is given in when the contract's is unsafe.
+DEFAULT_DB_URL_ENV_VAR = "DATABASE_URL"
+#: Names the LLM-written Persistence Contract may never set in the container.
+RESERVED_ENV_VARS = frozenset({
+    "PATH", "HOME", "LD_PRELOAD", "LD_LIBRARY_PATH", "PYTHONPATH", "VIRTUAL_ENV",
+    "APP_DIR", "INSTALL_TIMEOUT", "USER", "SHELL",
+})
+_ENV_VAR_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 DOCKER_DESKTOP_WINDOWS = r"C:\Program Files\Docker\Docker\Docker Desktop.exe"
 
@@ -163,6 +178,7 @@ class DockerAppRunner:
         engine_poll_interval: float = ENGINE_POLL_INTERVAL,
         app_startup_timeout: float = APP_STARTUP_TIMEOUT,
         app_poll_interval: float = APP_POLL_INTERVAL,
+        app_pid_grace: float = APP_PID_GRACE,
     ):
         if cpus is None or memory is None:
             from core.config import settings
@@ -181,6 +197,7 @@ class DockerAppRunner:
         self.engine_poll_interval = engine_poll_interval
         self.app_startup_timeout = app_startup_timeout
         self.app_poll_interval = app_poll_interval
+        self.app_pid_grace = app_pid_grace
 
         self.container: str | None = None
         self.venv_volume: str | None = None
@@ -197,6 +214,7 @@ class DockerAppRunner:
         self._spec = spec
         template, env = self._resolve(workspace, spec)
         self._ensure_engine()
+        self._sweep_leftovers()
         self._build(template)
         self._requirements = _requirements_files(workspace, spec.backend_root)
         self._create_container(workspace, template, env)
@@ -228,18 +246,54 @@ class DockerAppRunner:
         return self._last_log or result.output
 
     def stop(self) -> None:
-        self._close_client()
-        container, volume = self.container, self.venv_volume
-        if container is not None:
-            self.logs()  # keep the last log readable after removal
-        self.container = self.venv_volume = self.base_url = None
-        _LIVE_RUNNERS.discard(self)
-        for args in ([["rm", "-f", "-v", container]] if container else []) + \
-                    ([["volume", "rm", "-f", volume]] if volume else []):
-            try:
-                self._docker(args, timeout=COMMAND_TIMEOUT)
-            except Exception as exc:  # noqa: BLE001 — removal must never raise
-                logger.warning("[Runtime] docker %s failed: %s", " ".join(args), exc)
+        """Remove the container and its venv volume. Each is forgotten (and the runner
+        leaves the exit safety net) only once its removal succeeded, so an interrupted
+        or failed removal is retried by a later `stop()` or at interpreter exit."""
+        self.base_url = None
+        try:
+            self._close_client()
+            if self.container is not None:
+                self.logs()  # keep the last log readable after removal
+        finally:
+            if self.container is not None and self._remove(["rm", "-f", "-v", self.container]):
+                self.container = None
+            if self.container is None and self.venv_volume is not None \
+                    and self._remove(["volume", "rm", "-f", self.venv_volume]):
+                self.venv_volume = None
+            if self.container is None and self.venv_volume is None:
+                _LIVE_RUNNERS.discard(self)
+
+    def _remove(self, args: list[str]) -> bool:
+        """Run a `docker rm`-style command; True once the object is gone. Never raises
+        an Exception (an interrupt still propagates, leaving the state for a retry)."""
+        try:
+            result = self._docker(args, timeout=COMMAND_TIMEOUT)
+        except Exception as exc:  # noqa: BLE001 — removal must never raise
+            logger.warning("[Runtime] docker %s failed: %s", " ".join(args), exc)
+            return False
+        if result.returncode == 0 or "no such" in result.output.lower():
+            return True
+        logger.warning("[Runtime] docker %s failed: %s", " ".join(args), result.output)
+        return False
+
+    def _sweep_leftovers(self) -> None:
+        """Best effort: remove runtime containers (and their venv volumes) that no
+        live runner in this process owns, e.g. left behind by a killed run."""
+        owned = {runner.container for runner in list(_LIVE_RUNNERS)}
+        try:
+            result = self._docker(["ps", "-a", "--filter", f"label={LABEL}", "--format", "{{.Names}}"],
+                                  timeout=COMMAND_TIMEOUT)
+        except Exception as exc:  # noqa: BLE001 — a sweep must never block a start
+            logger.warning("[Runtime] Could not list leftover runtime containers: %s", exc)
+            return
+        if result.returncode != 0:
+            return
+        for name in result.stdout.split():
+            if name in owned:
+                continue
+            logger.info("[Runtime] Removing the leftover runtime container %s", name)
+            if self._remove(["rm", "-f", "-v", name]):
+                self._remove(["volume", "rm", "-f", f"{name}-venv"])
 
     # ── Stack ────────────────────────────────────────────────────────────────
 
@@ -265,14 +319,15 @@ class DockerAppRunner:
                 raise RunnerUnavailable(
                     f"no Docker template for the database {spec.database!r} yet; "
                     f"supported: {', '.join(sorted(SUPPORTED_DATABASE_URLS))}")
-            env[spec.db_url_env_var or "DATABASE_URL"] = url
+            env[_safe_db_url_env_var(spec.db_url_env_var)] = url
         return template, env
 
     # ── Engine ───────────────────────────────────────────────────────────────
 
     def _engine_up(self) -> bool:
         try:
-            return self._docker(["info", "--format", "{{.ServerVersion}}"], timeout=COMMAND_TIMEOUT).returncode == 0
+            return self._docker(["info", "--format", "{{.ServerVersion}}"],
+                                timeout=ENGINE_PROBE_TIMEOUT).returncode == 0
         except FileNotFoundError:
             raise RunnerUnavailable("the docker CLI is not installed") from None
         except subprocess.TimeoutExpired:
@@ -307,18 +362,23 @@ class DockerAppRunner:
 
     # ── Image and container ──────────────────────────────────────────────────
 
+    def _docker_or_skip(self, args: list[str], what: str, timeout: float = COMMAND_TIMEOUT) -> CommandResult:
+        """`docker <args>`; a timeout is a Docker-side failure: RunnerUnavailable."""
+        try:
+            return self._docker(args, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise RunnerUnavailable(f"{what} timed out after {timeout:g} s") from None
+
     def _build(self, template: StackTemplate) -> None:
         tag = template.image_tag
-        if self._docker(["image", "inspect", tag], timeout=COMMAND_TIMEOUT).returncode == 0:
+        if self._docker_or_skip(["image", "inspect", tag], "checking for the runtime image").returncode == 0:
             return
         logger.info("[Runtime] Building the %s runtime image %s", template.label, tag)
         with tempfile.TemporaryDirectory(prefix="sh-runtime-") as context:
             for name, text in (("Dockerfile", template.dockerfile), ("runtime.sh", template.start_script)):
                 Path(context, name).write_text(text, encoding="utf-8", newline="\n")
-            try:
-                result = self._docker(["build", "-t", tag, context], timeout=BUILD_TIMEOUT)
-            except subprocess.TimeoutExpired:
-                raise RunnerUnavailable(f"building the {template.label} runtime image timed out") from None
+            result = self._docker_or_skip(["build", "-t", tag, context],
+                                          f"building the {template.label} runtime image", timeout=BUILD_TIMEOUT)
         if result.returncode != 0:
             raise RunnerUnavailable(
                 f"could not build the {template.label} runtime image: {_tail(result.output, 20)}")
@@ -335,10 +395,10 @@ class DockerAppRunner:
             name=name, image=template.image_tag, output_dir=str(workspace.output_dir.resolve()),
             venv_volume=self.venv_volume, cpus=self.cpus, memory=self.memory, env=env,
         )
-        result = self._docker(args, timeout=COMMAND_TIMEOUT)
+        result = self._docker_or_skip(args, "creating the runtime container")
         if result.returncode != 0:
             raise RunnerUnavailable(f"could not create the runtime container: {_tail(result.output, 20)}")
-        port = self._docker(["port", name, f"{APP_PORT}/tcp"], timeout=COMMAND_TIMEOUT)
+        port = self._docker_or_skip(["port", name, f"{APP_PORT}/tcp"], "reading the runtime container's port")
         if port.returncode != 0 or ":" not in port.stdout:
             raise RunnerUnavailable(f"could not read the runtime container's port: {port.output}")
         host_port = port.stdout.strip().splitlines()[0].rsplit(":", 1)[1]
@@ -378,13 +438,20 @@ class DockerAppRunner:
 
     def _wait_for_app(self) -> None:
         """Until the app accepts connections; a dead app process raises StartFailed
-        with its log. On timeout it returns: the health Smoke check reports it."""
-        deadline = self._clock() + self.app_startup_timeout
+        with its log. On timeout it returns: the health Smoke check reports it.
+
+        `alive` exits 2 while there is no PID file yet: right after the detached
+        launch that is tolerated for `app_pid_grace` seconds, then it is a crash."""
+        launched = self._clock()
+        deadline = launched + self.app_startup_timeout
         while True:
-            if self._exec(["alive"], timeout=COMMAND_TIMEOUT).returncode != 0:
+            alive = self._exec(["alive"], timeout=COMMAND_TIMEOUT).returncode
+            if alive == 2 and self._clock() - launched < self.app_pid_grace:
+                pass  # the start script has not written its PID file yet
+            elif alive != 0:
                 log = self.logs()
                 raise StartFailed("crash", "the app process exited while starting", log=log)
-            if self._probe(self.base_url):
+            elif self._probe(self.base_url):
                 return
             remaining = deadline - self._clock()
             if remaining <= 0:
@@ -418,7 +485,7 @@ def docker_run_args(
         "--user", "10001:10001",
         "--cpus", f"{cpus:g}", "--memory", memory, "--pids-limit", "512",
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-        "--mount", f"type=bind,source={output_dir},target={CONTAINER_OUTPUT},readonly",
+        "--mount", f"type=bind,{_csv_field('source=' + output_dir)},target={CONTAINER_OUTPUT},readonly",
         "--mount", f"type=volume,source={venv_volume},target={VENV_DIR}",
         "--mount", f"type=volume,source={PIP_CACHE_VOLUME},target={PIP_CACHE_DIR}",
         "-p", f"127.0.0.1::{APP_PORT}",
@@ -426,6 +493,24 @@ def docker_run_args(
     for key, value in env.items():
         args += ["-e", f"{key}={value}"]
     return [*args, image]
+
+
+def _csv_field(field: str) -> str:
+    """One field of Docker's comma-separated --mount value, CSV-quoted when it must be."""
+    if any(c in field for c in ',"\r\n'):
+        return '"' + field.replace('"', '""') + '"'
+    return field
+
+
+def _safe_db_url_env_var(name: str | None) -> str:
+    """The contract's database URL variable, or DATABASE_URL when it is not a plain,
+    non-reserved environment variable name (the contract is LLM-written)."""
+    if name and _ENV_VAR_NAME.fullmatch(name) and name.upper() not in RESERVED_ENV_VARS:
+        return name
+    if name:
+        logger.warning("[Runtime] Unsafe database URL variable %r in the Persistence Contract; using %s",
+                       name, DEFAULT_DB_URL_ENV_VAR)
+    return DEFAULT_DB_URL_ENV_VAR
 
 
 def _requirements_files(workspace: Workspace, backend_root: str) -> list[str]:

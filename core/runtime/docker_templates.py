@@ -8,7 +8,7 @@ the Docker app runner drives inside the container:
   runtime.sh install <requirements files...>   install the app's dependencies into the venv
   runtime.sh stop                              stop the app process, wipe the data folder, clear the log
   runtime.sh run                               start the app (detached by the runner)
-  runtime.sh alive                             exit 0 while the app process runs
+  runtime.sh alive                             exit 0 while the app process runs (2: no PID file yet)
   runtime.sh logs <lines>                      the app's last log lines
 
 The container's main process only keeps it alive; the app process is started,
@@ -125,13 +125,14 @@ case "$1" in
     : >"$LOG"    # each (re)start logs afresh: an old traceback must not outlive its app
     ;;
   run)
-    cd "$APP_DIR" || exit 1
     echo $$ >"$PID"
+    cd "$APP_DIR" || exit 1
     echo "+ uvicorn main:app (from $APP_DIR)" >>"$LOG"
     exec {VENV_DIR}/bin/python -m uvicorn main:app --host 0.0.0.0 --port {APP_PORT} >>"$LOG" 2>&1
     ;;
   alive)
-    [ -f "$PID" ] && kill -0 "$(cat "$PID")" 2>/dev/null
+    [ -f "$PID" ] || exit 2    # not written yet: the runner tolerates this briefly after launch
+    kill -0 "$(cat "$PID")" 2>/dev/null || exit 1
     ;;
   logs)
     touch "$LOG"
