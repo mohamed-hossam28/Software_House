@@ -166,6 +166,47 @@ def _node_line(node: Any) -> int:
     return line or 1
 
 
+# ── Frontend calls ───────────────────────────────────────────────────────────
+
+
+class FrontendCall(NamedTuple):
+    """One statically resolved frontend HTTP call."""
+    file: str
+    line: int
+    method: str
+    candidates: list[str]   # normalized path readings, best first
+
+
+def extract_frontend_calls(files: dict[str, str]) -> list[FrontendCall]:
+    """Every fetch/axios/request-helper call in the JavaScript *files* whose
+    method and path are statically known. Files that do not parse are skipped
+    (the syntax check reports them)."""
+    trees: dict[str, Any] = {}
+    for filepath, code in sorted(files.items()):
+        if filepath.endswith((".js", ".mjs")) and code:
+            tree, _ = _parse(code)
+            if tree is not None:
+                trees[filepath] = tree
+    helpers = _find_request_helpers(trees.values())
+    calls: list[FrontendCall] = []
+    for filepath, tree in trees.items():
+        calls.extend(call._replace(file=filepath) for call in _frontend_calls(tree, helpers))
+    return calls
+
+
+def _frontend_calls(tree: Any, helpers: dict[str, "_HelperSpec"]):
+    """FrontendCall (file left empty) for each resolvable HTTP call in *tree*."""
+    for node in _walk(tree):
+        if node.type != "CallExpression":
+            continue
+        url_expr, method = _call_info(node)
+        if url_expr is None:
+            url_expr, method = _helper_call_info(node, helpers)
+        candidates = _path_candidates(url_expr)
+        if candidates and method:
+            yield FrontendCall("", _node_line(node), method, candidates)
+
+
 # ── Contract matching ────────────────────────────────────────────────────────
 
 
@@ -176,19 +217,12 @@ def _check_urls(
     helpers: dict[str, "_HelperSpec"],
 ) -> list[StaticFinding]:
     findings: list[StaticFinding] = []
-    for node in _walk(tree):
-        if node.type != "CallExpression":
-            continue
-        url_expr, method = _call_info(node)
-        if url_expr is None:
-            url_expr, method = _helper_call_info(node, helpers)
-        candidates = _path_candidates(url_expr)
-        if not candidates or not method:
-            continue
+    for call in _frontend_calls(tree, helpers):
+        candidates, method = call.candidates, call.method
         if _any_candidate_matches(candidates, method, targets):
             continue
         methods_on_path = _methods_on_any_candidate(candidates, targets)
-        line = _node_line(node)
+        line = call.line
         if methods_on_path:
             message = (
                 f"Frontend call to {method} {candidates[0]} hits a contract path but no "

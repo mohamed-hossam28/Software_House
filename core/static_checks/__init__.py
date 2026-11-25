@@ -20,6 +20,7 @@ from core.static_checks.sql_checker import check_sql
 from core.static_checks.persistence_checker import check_persistence
 from core.static_checks.html_checker import check_html_asset_links
 from core.static_checks.entity_contract_checker import check_entity_contract
+from core.static_checks.frontend_coverage_checker import check_frontend_coverage
 
 ALL_CHECKS = [
     check_python,
@@ -29,6 +30,7 @@ ALL_CHECKS = [
     check_persistence,
     check_html_asset_links,
     check_entity_contract,
+    check_frontend_coverage,
 ]
 
 
