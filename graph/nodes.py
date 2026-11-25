@@ -20,6 +20,7 @@ from agents.backend import BackendAgent
 from agents.frontend import FrontendAgent
 from agents.integration import IntegrationAgent
 from agents.docs import DocsAgent
+from agents.test import TestAgent
 
 # Import core state and statuses
 from core.state import ProjectState, ProjectStatus, diff_state, final_status
@@ -220,6 +221,34 @@ def make_frontend_node(
     """Frontend node: runs the FrontendAgent to generate user interface components and styling."""
     model = model or settings.agent_llm("frontend").model
     return _make_coding_node(FrontendAgent, provider, model, settings.fe_max_tokens, workspace)
+
+
+def make_test_node(
+    provider: BaseLLMProvider | str, workspace: Workspace, model: str | None = None,
+) -> Callable[[dict], dict]:
+    """
+    Test node: runs the TestAgent in the fan-out after the Planner, writing
+    Acceptance scenarios from the requirements, API contracts and Entity
+    Contract (never the code), checked by the contract validator. Writes them
+    to the acceptance-tests folder in *workspace*'s output.
+    """
+    model = model or settings.agent_llm("test").model
+    retries, backoff = settings.default_retries, settings.default_backoff
+
+    def test_node(state: dict) -> dict:
+        logger.info("[GraphNode] Running TestAgent (Acceptance scenarios)...")
+        agent = TestAgent(
+            provider=provider,
+            model=model,
+            max_tokens=settings.default_max_tokens or 8192,
+            retries=retries,
+            backoff=backoff if backoff is not None else 2.0,
+            temperature=0.0,
+            workspace=workspace,
+        )
+        return agent.run(state)
+
+    return test_node
 
 
 def make_integration_node(

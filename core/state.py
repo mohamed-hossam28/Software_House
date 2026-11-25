@@ -19,6 +19,7 @@ from functools import cache
 from datetime import datetime
 
 from core.entity_contract import Entity
+from core.acceptance import AcceptanceScenario, DroppedScenario, NotTestableRequirement
 
 
 # ────────────────────────────────────────────────────────────────────────────────
@@ -901,6 +902,11 @@ class ProjectState(BaseModel):
     # ── Error tracking (parallel-safe via reducers) ─────────────────────────
     errors: Annotated[list[dict[str, str]], ERRORS_POLICY.merge] = Field(default_factory=list)     # [{agent, message, ts}]
     current_agent: Annotated[str, CURRENT_AGENT_POLICY.merge] = ""
+
+    # ── Test agent: Acceptance scenarios (written in the fan-out, by the Test agent only) ──
+    acceptance_scenarios: list[AcceptanceScenario]     = Field(default_factory=list)
+    not_testable_by_api:  list[NotTestableRequirement] = Field(default_factory=list)
+    dropped_scenarios:    list[DroppedScenario]        = Field(default_factory=list)  # still invalid after MAX_SCENARIO_FIXES
 
     # ── Helpers ───────────────────────────────
     def log_error(self, agent: str, message: str) -> None:
