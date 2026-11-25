@@ -435,3 +435,76 @@ class TestRequestHelperCalls:
         findings = _url_findings(files)
         assert len(findings) == 1
         assert "GET /ghosts" in findings[0].message
+
+
+class TestTypedRouteParameters:
+    """A slot typed int/float/UUID never serves a literal segment of another kind."""
+
+    INT_ROUTE = '@app.get("/todos/{todo_id}")\ndef get_todo(todo_id: int): ...\n'
+
+    def test_annotated_int_param_recorded_as_typed_slot(self):
+        files = {"output/src/main.py": self.INT_ROUTE}
+        assert extract_backend_routes(files) == {("todos", "{int}"): frozenset({"GET"})}
+
+    def test_path_converter_recorded_as_typed_slot(self):
+        files = {"output/src/main.py": '@app.get("/todos/{todo_id:int}")\ndef f(todo_id): ...\n'}
+        assert extract_backend_routes(files) == {("todos", "{int}"): frozenset({"GET"})}
+
+    def test_int_route_does_not_implement_literal_contract(self):
+        files = {"output/src/main.py": self.INT_ROUTE}
+        contracts = [("GET", "/todos/count")]
+        findings = check_backend_routes(files, None, make_architecture(contracts))
+        assert len(findings) == 1
+        assert findings[0].check == "backend_routes"
+        assert "GET /todos/count" in findings[0].message
+
+    def test_converter_int_route_does_not_implement_literal_contract(self):
+        files = {"output/src/main.py": '@app.get("/todos/{todo_id:int}")\ndef f(todo_id): ...\n'}
+        findings = check_backend_routes(files, None, make_architecture([("GET", "/todos/count")]))
+        assert [f.check for f in findings] == ["backend_routes"]
+
+    def test_int_route_still_implements_param_and_numeric_contracts(self):
+        files = {"output/src/main.py": self.INT_ROUTE}
+        contracts = [("GET", "/todos/{id}"), ("GET", "/todos/42")]
+        assert check_backend_routes(files, None, make_architecture(contracts)) == []
+
+    def test_uuid_route_serves_uuids_only(self):
+        files = {"output/src/main.py": (
+            "from typing import Annotated\nfrom uuid import UUID\n"
+            '@app.get("/items/{item_id}")\n'
+            "def f(item_id: Annotated[UUID, Path()]): ...\n"
+        )}
+        ok = [("GET", "/items/123e4567-e89b-12d3-a456-426614174000")]
+        assert check_backend_routes(files, None, make_architecture(ok)) == []
+        bad = [("GET", "/items/latest")]
+        assert len(check_backend_routes(files, None, make_architecture(bad))) == 1
+
+    def test_str_param_still_serves_literal_contract(self):
+        files = {"output/src/main.py": '@app.get("/users/{id}")\ndef f(id: str): ...\n'}
+        assert check_backend_routes(files, None, make_architecture([("GET", "/users/me")])) == []
+
+    def test_literal_route_alongside_int_route_implements_contract(self):
+        files = {"output/src/main.py": (
+            '@app.get("/todos/count")\ndef c(): ...\n' + self.INT_ROUTE
+        )}
+        contracts = [("GET", "/todos/count"), ("GET", "/todos/{id}")]
+        assert check_backend_routes(files, None, make_architecture(contracts)) == []
+
+    def test_helper_call_to_literal_not_served_by_int_route(self):
+        files = {
+            "output/src/main.py": '@app.get("/todos")\ndef a(): ...\n' + self.INT_ROUTE,
+            "output/static/api.js": (
+                "class TodoApi {\n"
+                "  async request(path, options = {}) {\n"
+                "    const res = await fetch(`${API_BASE}${path}`, options);\n"
+                "    return res.json();\n"
+                "  }\n"
+                "  list() { return this.request('/todos'); }\n"
+                "  get(id) { return this.request(`/todos/${id}`); }\n"
+                "  count() { return this.request('/todos/count'); }\n"
+                "}\n"
+            ),
+        }
+        findings = _url_findings(files)
+        assert len(findings) == 1
+        assert "GET /todos/count" in findings[0].message

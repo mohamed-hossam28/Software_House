@@ -44,6 +44,7 @@ from core.static_checks.http_paths import (
     contract_index,
     normalize_path,
     path_shape,
+    serves,
     shapes_match,
 )
 from core.static_checks.route_checker import extract_backend_routes
@@ -194,14 +195,16 @@ def extract_frontend_calls(files: dict[str, str]) -> list[FrontendCall]:
     return calls
 
 
-def _frontend_calls(tree: Any, helpers: dict[str, "_HelperSpec"]):
-    """FrontendCall (file left empty) for each resolvable HTTP call in *tree*."""
+def _frontend_calls(tree: Any, helpers: "_Helpers"):
+    """FrontendCall (file left empty) for each resolvable HTTP call in *tree*.
+    A helper body's own call that forwards its parameter as the URL is skipped:
+    the helper's call sites are the real frontend calls."""
     for node in _walk(tree):
-        if node.type != "CallExpression":
+        if node.type != "CallExpression" or id(node) in helpers.forwarding:
             continue
         url_expr, method = _call_info(node)
         if url_expr is None:
-            url_expr, method = _helper_call_info(node, helpers)
+            url_expr, method = _helper_call_info(node, helpers.specs)
         candidates = _path_candidates(url_expr)
         if candidates and method:
             yield FrontendCall("", _node_line(node), method, candidates)
@@ -214,7 +217,7 @@ def _check_urls(
     filepath: str,
     tree: Any,
     targets: HTTPIndex,
-    helpers: dict[str, "_HelperSpec"],
+    helpers: "_Helpers",
 ) -> list[StaticFinding]:
     findings: list[StaticFinding] = []
     for call in _frontend_calls(tree, helpers):
@@ -250,14 +253,7 @@ def _any_candidate_matches(
     targets: HTTPIndex,
 ) -> bool:
     """True when any path candidate matches a contract or implemented route."""
-    for path in candidates:
-        shape = path_shape(path)
-        if method in targets.get(shape, frozenset()):
-            return True
-        for known, methods in targets.items():
-            if method in methods and shapes_match(shape, known):
-                return True
-    return False
+    return any(serves(targets, method, path_shape(path)) for path in candidates)
 
 
 def _methods_on_any_candidate(
@@ -335,14 +331,24 @@ def _object_property(obj: Any, key: str) -> Any | None:
 # the argument in the URL parameter's position and its method comes from the
 # argument the helper forwards as fetch's method (a method parameter, an
 # options parameter, or a literal). Helpers are found across all JavaScript
-# files, so a client defined in api.js is recognised when app.js calls it, and
-# matched by bare name (`request(...)`) or member name (`api.request(...)`).
+# files, so a client defined in api.js is recognised when app.js calls it.
+#
+# Calls are matched by receiver as well as name: a plain function is called
+# by bare name (`request(...)`); a method is called on `this`, on the object
+# or class that defines it (`api.request(...)`), or on an instance of that
+# class (`client = new Client(); client.request(...)`). So `someMap.get(...)`
+# is never mistaken for a helper named `get`. The fetch call inside a helper
+# that forwards the helper's parameter as its URL is not itself a frontend
+# call — its path is only known at the helper's call sites.
 # Only the call-site path is matched — any prefix the helper adds is treated as
 # a base URL, like a template literal's leading interpolation.
 
 #: How a helper's HTTP method is decided:
 #: ("literal", METHOD) | ("arg", index, default) | ("options", index, default).
 _MethodSpec = tuple
+#: How a call names its callee: (receiver, name); receiver None for `name(...)`,
+#: "this" for `this.name(...)`, the identifier for `obj.name(...)`.
+_CalleeKey = tuple
 
 
 class _HelperSpec(NamedTuple):
@@ -350,43 +356,116 @@ class _HelperSpec(NamedTuple):
     method: _MethodSpec      # how the HTTP method is derived from the arguments
 
 
+class _Helpers(NamedTuple):
+    specs: dict[_CalleeKey, _HelperSpec]   # callee key → helper spec
+    forwarding: set[int]                   # id() of calls forwarding a parameter as URL
+
+
+class _Function(NamedTuple):
+    keys: list[_CalleeKey]                 # every callee key that reaches this function
+    params: list[str | None]
+    calls: list[tuple[Any, _CalleeKey | None, list[Any]]]   # (call, callee key, args)
+    local_values: dict[str, Any]
+
+
 _FETCH = _HelperSpec(0, ("options", 1, "GET"))
+_FETCH_KEYS = [(None, "fetch"), ("window", "fetch"), ("globalThis", "fetch"), ("self", "fetch")]
 _FUNCTION_TYPES = {"FunctionExpression", "ArrowFunctionExpression"}
+_OWNER_TYPES = {"ClassDeclaration", "ClassExpression", "ObjectExpression"}
 
 
-def _find_request_helpers(trees) -> dict[str, _HelperSpec]:
-    """Request helpers defined in *trees*, by name; `fetch` itself included."""
-    functions = [fn for tree in trees for fn in _function_definitions(tree)]
-    helpers: dict[str, _HelperSpec] = {"fetch": _FETCH}
+def _find_request_helpers(trees) -> _Helpers:
+    """Request helpers defined in *trees*, by callee key; `fetch` itself included."""
+    trees = list(trees)
+    instances = _class_instances(trees)
+    functions = [
+        _prepare_function(keys, params, body)
+        for tree in trees
+        for keys, params, body in _function_definitions(tree, instances)
+    ]
+    specs: dict[_CalleeKey, _HelperSpec] = {key: _FETCH for key in _FETCH_KEYS}
     changed = True
     while changed:                       # helpers may wrap helpers: iterate to a fixpoint
         changed = False
-        for name, params, body in functions:
-            if name in helpers:
+        for fn in functions:
+            if all(key in specs for key in fn.keys):
                 continue
-            spec = _derive_helper(params, body, helpers)
+            spec = _derive_helper(fn, specs)
             if spec is not None:
-                helpers[name] = spec
+                for key in fn.keys:
+                    specs.setdefault(key, spec)
                 changed = True
-    return helpers
+    forwarding = {
+        id(call)
+        for fn in functions
+        for call, key, args in fn.calls
+        if _forwarded_path_index(fn, specs.get(key), args) is not None
+    }
+    return _Helpers(specs, forwarding)
 
 
-def _function_definitions(tree: Any):
-    """(name, parameter names, body) for every named function in *tree*."""
-    for node in _walk(tree):
-        name, fn = None, None
-        if node.type == "FunctionDeclaration" and node.id is not None:
-            name, fn = node.id.name, node
+def _class_instances(trees) -> dict[str, list[str]]:
+    """{class name: identifiers assigned `new ClassName(...)`} across *trees*."""
+    instances: dict[str, list[str]] = {}
+    for tree in trees:
+        for node in _walk(tree):
+            if (
+                node.type == "VariableDeclarator"
+                and node.id.type == "Identifier"
+                and node.init is not None
+                and node.init.type == "NewExpression"
+                and node.init.callee.type == "Identifier"
+            ):
+                instances.setdefault(node.init.callee.name, []).append(node.id.name)
+    return instances
+
+
+def _function_definitions(tree: Any, instances: dict[str, list[str]]):
+    """(callee keys, parameter names, body) for every named function in *tree*."""
+    owner_names: dict[int, list[str]] = {}       # id(class/object node) → names bound to it
+    for node in _walk(tree):                     # parents are visited before children
+        if node.type == "VariableDeclarator" and node.init is not None:
+            if node.id.type == "Identifier" and node.init.type in _OWNER_TYPES:
+                owner_names.setdefault(id(node.init), []).append(node.id.name)
+        elif node.type == "AssignmentExpression" and node.right.type in _OWNER_TYPES:
+            if node.left.type == "Identifier":
+                owner_names.setdefault(id(node.right), []).append(node.left.name)
+
+        if node.type in _OWNER_TYPES:
+            yield from _member_functions(node, owner_names.get(id(node), []), instances)
+        elif node.type == "FunctionDeclaration" and node.id is not None:
+            yield [(None, node.id.name)], _params(node), node.body
         elif node.type == "VariableDeclarator" and node.init is not None:
             if node.id.type == "Identifier" and node.init.type in _FUNCTION_TYPES:
-                name, fn = node.id.name, node.init
-        elif node.type in ("MethodDefinition", "Property"):
-            if node.value is not None and node.value.type in _FUNCTION_TYPES:
-                name, fn = _key_name(node.key), node.value
+                yield [(None, node.id.name)], _params(node.init), node.init.body
         elif node.type == "AssignmentExpression" and node.right.type in _FUNCTION_TYPES:
-            name, fn = _callee_name(node.left), node.right
-        if name and fn is not None:
-            yield name, [_param_name(p) for p in fn.params or []], fn.body
+            key = _callee_key(node.left)
+            if key is not None:
+                yield [key], _params(node.right), node.right.body
+
+
+def _member_functions(owner: Any, names: list[str], instances: dict[str, list[str]]):
+    """(callee keys, params, body) for the methods of a class or object literal."""
+    if owner.type == "ObjectExpression":
+        members = owner.properties or []
+    else:
+        if owner.id is not None:
+            names = [*names, owner.id.name]
+        members = owner.body.body or []
+    receivers = ["this", *names]
+    if owner.type != "ObjectExpression":
+        receivers += [i for name in names for i in instances.get(name, [])]
+    for member in members:
+        if member.type not in ("MethodDefinition", "Property") or member.computed:
+            continue
+        value = getattr(member, "value", None)
+        name = _key_name(member.key)
+        if name and value is not None and value.type in _FUNCTION_TYPES:
+            yield [(r, name) for r in dict.fromkeys(receivers)], _params(value), value.body
+
+
+def _params(fn: Any) -> list[str | None]:
+    return [_param_name(p) for p in fn.params or []]
 
 
 def _key_name(key: Any) -> str | None:
@@ -405,38 +484,58 @@ def _param_name(param: Any) -> str | None:
     return param.name if param.type == "Identifier" else None
 
 
-def _callee_name(callee: Any) -> str | None:
-    """Name a call is made through: `name(...)` or `obj.name(...)`."""
+def _callee_key(callee: Any) -> _CalleeKey | None:
+    """How a call names its callee: `name(...)`, `this.name(...)` or `obj.name(...)`."""
     if callee.type == "Identifier":
-        return callee.name
+        return (None, callee.name)
     if callee.type == "MemberExpression" and not callee.computed:
-        return _key_name(callee.property)
+        name = _key_name(callee.property)
+        if name is None:
+            return None
+        if callee.object.type == "ThisExpression":
+            return ("this", name)
+        if callee.object.type == "Identifier":
+            return (callee.object.name, name)
     return None
 
 
+def _prepare_function(keys: list[_CalleeKey], params: list[str | None], body: Any) -> _Function:
+    """The function with its calls and local variable values collected once."""
+    calls = []
+    local_values: dict[str, Any] = {}
+    for node in _walk(body):
+        if node.type == "CallExpression":
+            calls.append((node, _callee_key(node.callee), list(node.arguments or [])))
+        elif (
+            node.type == "VariableDeclarator"
+            and node.id.type == "Identifier"
+            and node.init is not None
+        ):
+            local_values[node.id.name] = node.init
+    return _Function(keys, params, calls, local_values)
+
+
+def _forwarded_path_index(
+    fn: _Function,
+    spec: _HelperSpec | None,
+    args: list[Any],
+) -> int | None:
+    """Parameter of *fn* that a call to a helper with *spec* receives as its URL path."""
+    if spec is None or spec.path_index >= len(args):
+        return None
+    return _url_param_index(args[spec.path_index], fn.params, fn.local_values)
+
+
 def _derive_helper(
-    params: list[str | None],
-    body: Any,
-    helpers: dict[str, _HelperSpec],
+    fn: _Function,
+    specs: dict[_CalleeKey, _HelperSpec],
 ) -> _HelperSpec | None:
     """Spec of the function when it forwards a parameter as a known helper's URL."""
-    local_values = {
-        node.id.name: node.init
-        for node in _walk(body)
-        if node.type == "VariableDeclarator"
-        and node.id.type == "Identifier"
-        and node.init is not None
-    }
-    for node in _walk(body):
-        if node.type != "CallExpression":
-            continue
-        spec = helpers.get(_callee_name(node.callee) or "")
-        args = list(node.arguments or [])
-        if spec is None or spec.path_index >= len(args):
-            continue
-        path_index = _url_param_index(args[spec.path_index], params, local_values)
+    for _call, key, args in fn.calls:
+        spec = specs.get(key)
+        path_index = _forwarded_path_index(fn, spec, args)
         if path_index is not None:
-            return _HelperSpec(path_index, _forward_method(spec.method, args, params))
+            return _HelperSpec(path_index, _forward_method(spec.method, args, fn.params))
     return None
 
 
@@ -548,10 +647,12 @@ def _options_spec(expr: Any, params: list[str | None], default: str) -> _MethodS
     return spec
 
 
-def _helper_call_info(call: Any, helpers: dict[str, _HelperSpec]) -> tuple[Any, str | None]:
+def _helper_call_info(
+    call: Any,
+    specs: dict[_CalleeKey, _HelperSpec],
+) -> tuple[Any, str | None]:
     """(URL expression, HTTP method) for a call through a request helper."""
-    name = _callee_name(call.callee)
-    spec = helpers.get(name or "")
+    spec = specs.get(_callee_key(call.callee))
     args = list(call.arguments or [])
     if spec is None or spec.path_index >= len(args):
         return None, None
