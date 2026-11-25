@@ -83,6 +83,7 @@ def test_finalize_writes_summary_and_complete_findings_report(workspace, tmp_pat
         "warnings": 1,
         "repair_rounds": 2,
         "repaired_files": 1,
+        "dismissed": 0,
     }
     assert report["repaired_files"] == ["output/backend/main.py"]
     assert report["findings"] == checks["findings"]

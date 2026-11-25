@@ -30,15 +30,19 @@ def static_checks_snapshot(state: Any) -> dict[str, Any]:
     def enum_str(value: Any) -> str:
         return getattr(value, "value", str(value or "")) or ""
 
-    serialized = [
-        {
+    def serialize(finding: Any) -> dict[str, Any]:
+        return {
             "file": getattr(finding, "file", ""),
             "check": getattr(finding, "check", ""),
             "severity": enum_str(getattr(finding, "severity", "")),
             "line": getattr(finding, "line", 0),
             "message": getattr(finding, "message", ""),
         }
-        for finding in findings
+
+    serialized = [serialize(finding) for finding in findings]
+    dismissed = [
+        {"finding": serialize(getattr(d, "finding", None)), "reason": getattr(d, "reason", "")}
+        for d in (getattr(static_checks, "dismissed", None) or [])
     ]
     error_count = sum(1 for finding in serialized if finding["severity"] == "error")
     warn_count = sum(1 for finding in serialized if finding["severity"] == "warn")
@@ -52,17 +56,20 @@ def static_checks_snapshot(state: Any) -> dict[str, Any]:
         "repaired_count": len(repaired_files),
         "repaired_files": repaired_files,
         "findings": serialized,
+        "dismissed_count": len(dismissed),
+        "dismissed": dismissed,                 # false positives, each with its reason
     }
 
 
 def format_static_checks_summary(state: Any) -> str:
-    """One-line final verdict with finding and repair counts."""
+    """One-line final verdict with finding, repair and dismissal counts."""
     checks = static_checks_snapshot(state)
     return (
         f"Integration verdict: {checks['verdict']} "
         f"(findings: {checks['findings_count']}, errors: {checks['errors']}, "
         f"warnings: {checks['warnings']}, repair rounds: {checks['repair_rounds']}, "
-        f"repaired files: {checks['repaired_count']})"
+        f"repaired files: {checks['repaired_count']}, "
+        f"dismissed: {checks['dismissed_count']})"
     )
 
 
@@ -85,9 +92,11 @@ def write_static_checks_report(state: Any, workspace: Workspace | None = None) -
                 "warnings": checks["warnings"],
                 "repair_rounds": checks["repair_rounds"],
                 "repaired_files": checks["repaired_count"],
+                "dismissed": checks["dismissed_count"],
             },
             "repaired_files": checks["repaired_files"],
             "findings": checks["findings"],
+            "dismissed": checks["dismissed"],
         }
 
         rel = "output/static_checks_report.json"   # workspace-relative, forward slashes on every OS

@@ -20,6 +20,13 @@ checker seam (core.static_checks.run_all_checks) over them, and repairs:
     content, all its findings with line numbers, and the relevant contract
     excerpt (API contract for HTTP issues, Code Manifest field contract for
     schema issues)
+  - the repair reply may declare a numbered finding a false positive, with a
+    reason, instead of changing the code; the finding is then Dismissed (kept
+    with its reason in static_checks.dismissed), never counted as repaired,
+    and a reply that only dismisses leaves the file unchanged
+  - the repair prompt bans the workarounds that clear a checker without
+    fixing the cause: guessing method names, building identifiers at runtime,
+    and catching broad exceptions to hide a mismatch
   - the repaired file is written through the existing safe-write guard,
     replaces its bucket entry, and is re-checked on its own
   - maximum MAX_REPAIR_ROUNDS rounds per file — a failed attempt (LLM error,
@@ -30,10 +37,13 @@ checker seam (core.static_checks.run_all_checks) over them, and repairs:
 
 Outcome (state.static_checks):
 
-  - verdict  → pass (no errors) / repaired (every failing file healed) / failed
-  - findings → the final checker findings (repaired files' errors dropped)
+  - verdict  → pass (no errors, or every error Dismissed) / repaired (every
+    failing file healed or its findings Dismissed) / failed
+  - findings → the final checker findings (repaired files' errors and
+    Dismissed findings dropped)
   - rounds   → total repair rounds performed
-  - repaired_files → files that ended their rounds with zero error findings
+  - repaired_files → rewritten files that ended their rounds with zero error findings
+  - dismissed → the Dismissed findings, each with its reason
 
 Repair LLM calls go through the shared _call_with_system helper, so their
 tokens/call counts land in the same state metrics as every other agent.
@@ -54,6 +64,7 @@ from agents.coding_loop import (
     refusal_recorder,
 )
 from core.state import (
+    DismissedFinding,
     FindingSeverity,
     ProjectState,
     StaticChecks,
@@ -105,8 +116,49 @@ class Recovery(NamedTuple):
 class RepairOutcome(NamedTuple):
     """Outcome of the repair loop."""
     rounds: int                                   # repair rounds performed
-    repaired: list[str]                           # files left with no error finding
+    repaired: list[str]                           # rewritten files left with no error finding
     survivors: dict[str, list[StaticFinding]]     # file -> its remaining error findings
+    dismissed: list[DismissedFinding]             # findings declared false positives
+
+
+class RepairRound(NamedTuple):
+    """Outcome of one repair attempt on one file."""
+    remaining: list[StaticFinding]                # the file's error findings still open
+    rewritten: bool                               # the reply's code was written
+
+
+def _finding_key(finding: StaticFinding) -> tuple[str, str, str]:
+    """A finding's identity across re-checks: its line shifts when the file is rewritten."""
+    return (finding.file, finding.check, finding.message)
+
+
+def _is_dismissed(finding: StaticFinding, dismissed: list[DismissedFinding]) -> bool:
+    return _finding_key(finding) in {_finding_key(d.finding) for d in dismissed}
+
+
+def _false_positives(data: dict, file_errors: list[StaticFinding]) -> list[DismissedFinding]:
+    """The findings a repair reply declares false positives, each with a non-empty reason.
+
+    Either `"false_positives": [{"finding": <1-based number>, "reason": "..."}]`,
+    or `"false_positive": true` with one `"reason"` covering every finding of the file.
+    A declaration without a reason dismisses nothing.
+    """
+    if data.get("false_positive") is True:
+        reason = str(data.get("reason", "") or "").strip()
+        return [DismissedFinding(finding=f, reason=reason) for f in file_errors] if reason else []
+    dismissed: list[DismissedFinding] = []
+    entries = data.get("false_positives")
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        reason = str(entry.get("reason", "") or "").strip()
+        try:
+            index = int(entry.get("finding")) - 1
+        except (TypeError, ValueError):
+            continue
+        if reason and 0 <= index < len(file_errors) and not _is_dismissed(file_errors[index], dismissed):
+            dismissed.append(DismissedFinding(finding=file_errors[index], reason=reason))
+    return dismissed
 
 
 #: Maximum repair rounds per file. An unrepairable file stops after this many.
@@ -118,11 +170,33 @@ MAX_REGENERATE_ATTEMPTS = 2
 _HTTP_CHECKS = {"js_urls", "backend_routes"}
 _SCHEMA_CHECKS = {"sql_tables", "sql_columns"}
 
+#: Workarounds the repair step must never use to clear a finding.
+_REPAIR_BANS = (
+    "Never guess method or attribute names (no trying several names, no "
+    "getattr/hasattr probing, no retrying on TypeError or AttributeError): call "
+    "the names the contracts and the imported code define.",
+    "Never build identifiers, method names or keywords at runtime "
+    "(e.g. \"upd\" + \"ate\"), and never reword docstrings or comments, just to get "
+    "past a check.",
+    "Never catch a broad exception (bare except, except Exception) to hide a "
+    "mismatch or a failure: fix its cause.",
+)
+
+#: The repair reply's JSON shape.
+_REPAIR_REPLY_FORMAT = (
+    '{"filepath": "<path>", "code": "<full corrected file>", '
+    '"false_positives": [{"finding": <finding number>, "reason": "<why the finding is wrong>"}]}'
+)
+
 _REPAIR_SYSTEM_PROMPT = (
     "You are the Integration Agent's code repair step. You receive ONE generated "
-    "file, the static-check findings against it, and the relevant contracts. "
-    "Fix every finding while changing as little as possible. Reply with a single "
-    "JSON object: {\"filepath\": \"<path>\", \"code\": \"<full corrected file>\"}."
+    "file, the numbered static-check findings against it, and the relevant contracts. "
+    "Fix every real finding at its cause while changing as little as possible. "
+    "A static checker can be wrong: when a finding is a false positive, declare it "
+    "in false_positives with a reason instead of changing the code to satisfy the "
+    "checker. " + " ".join(_REPAIR_BANS) + " "
+    f"Reply with a single JSON object: {_REPAIR_REPLY_FORMAT}. Omit \"code\" when "
+    "every finding is a false positive; the file is then left unchanged."
 )
 
 
@@ -171,6 +245,7 @@ class IntegrationAgent(BaseAgent):
         ]
         verdict = StaticVerdict.REPAIRED if recovery.regenerated else StaticVerdict.PASS
         repaired_files: list[str] = list(recovery.regenerated)
+        dismissed: list[DismissedFinding] = []
         final_findings = findings
 
         if errors:
@@ -181,6 +256,7 @@ class IntegrationAgent(BaseAgent):
             outcome = self._repair_loop(ps, files, errors, unrepairable)
             rounds += outcome.rounds
             repaired_files += outcome.repaired
+            dismissed = outcome.dismissed
             # Individual rounds re-check only the repaired file's findings while
             # retaining the full project as dependency/schema context. After all
             # sequential repairs, this authoritative project check refreshes
@@ -201,6 +277,11 @@ class IntegrationAgent(BaseAgent):
                     severity=FindingSeverity.ERROR,
                     message=f"Final static checks failed: {exc}",
                 ))
+            # A dismissed finding is a false positive, not an open error.
+            final_findings = [
+                f for f in final_findings
+                if not (f.severity == FindingSeverity.ERROR and _is_dismissed(f, dismissed))
+            ]
 
             final_error_files = {
                 f.file
@@ -213,11 +294,12 @@ class IntegrationAgent(BaseAgent):
                 if filepath not in final_error_files
             ]
 
-            verdict = (
-                StaticVerdict.FAILED
-                if any(f.severity == FindingSeverity.ERROR for f in final_findings)
-                else StaticVerdict.REPAIRED
-            )
+            if any(f.severity == FindingSeverity.ERROR for f in final_findings):
+                verdict = StaticVerdict.FAILED
+            elif repaired_files or not all(_is_dismissed(f, dismissed) for f in errors):
+                verdict = StaticVerdict.REPAIRED
+            else:
+                verdict = StaticVerdict.PASS        # every error was a false positive
 
         final_findings = final_findings + missing_findings
         if any(f.severity == FindingSeverity.ERROR for f in final_findings):
@@ -237,6 +319,7 @@ class IntegrationAgent(BaseAgent):
             findings=final_findings,
             rounds=rounds,
             repaired_files=repaired_files,
+            dismissed=dismissed,
         )
 
         for f in survivors:
@@ -326,7 +409,9 @@ class IntegrationAgent(BaseAgent):
 
         Findings without a file (e.g. checker crashes) cannot be repaired and
         always count as survivors. A re-check's *unrepairable* findings are
-        not kept against the file.
+        not kept against the file. A finding the reply declares a false
+        positive is dismissed, not repaired: a file counts as repaired only
+        when its code was rewritten.
         """
         by_owner: dict[str, dict[str, list[StaticFinding]]] = {}
         for f in errors:
@@ -337,6 +422,7 @@ class IntegrationAgent(BaseAgent):
         rounds = 0
         repaired: list[str] = []
         survivors: dict[str, list[StaticFinding]] = {}
+        dismissed: list[DismissedFinding] = []
         for finding in errors:
             if not finding.file:
                 survivors.setdefault("", []).append(finding)
@@ -349,19 +435,20 @@ class IntegrationAgent(BaseAgent):
                 owner,
             )
             for filepath, file_errors in owned_files.items():
+                rewritten = False
                 for _ in range(MAX_REPAIR_ROUNDS):
                     rounds += 1
-                    file_errors = [
-                        f for f in self._repair_round(ps, files, filepath, file_errors, refuse)
-                        if not unrepairable(f)
-                    ]
+                    attempt = self._repair_round(ps, files, filepath, file_errors, refuse, dismissed)
+                    rewritten = rewritten or attempt.rewritten
+                    file_errors = [f for f in attempt.remaining if not unrepairable(f)]
                     if not file_errors:
-                        repaired.append(filepath)
+                        if rewritten:
+                            repaired.append(filepath)
                         break
                 if file_errors:
                     survivors[filepath] = file_errors
 
-        return RepairOutcome(rounds, repaired, survivors)
+        return RepairOutcome(rounds, repaired, survivors, dismissed)
 
     def _repair_round(
         self,
@@ -370,13 +457,16 @@ class IntegrationAgent(BaseAgent):
         filepath: str,
         file_errors: list[StaticFinding],
         refuse: Callable[[str, dict], None],
-    ) -> list[StaticFinding]:
-        """One repair attempt for *filepath*: prompt → LLM → safe-write → re-check.
+        dismissed: list[DismissedFinding],
+    ) -> RepairRound:
+        """One repair attempt for *filepath*: prompt → LLM → dismiss false
+        positives → safe-write → re-check.
 
-        Returns the file's remaining error findings ([] = repaired). A failed
-        attempt (LLM error, unusable reply, refused write) returns the file's
-        findings unchanged: the attempt consumed a round, and the file keeps
-        its remaining allowance.
+        Findings the reply declares false positives (with a reason) are added
+        to *dismissed* and leave the file's open findings; a reply that only
+        dismisses changes no code. A failed attempt (LLM error, unusable reply,
+        refused write) returns the file's other findings unchanged: the attempt
+        consumed a round, and the file keeps its remaining allowance.
         """
         prompt = self._build_repair_prompt(
             filepath, files.get(filepath, ""), file_errors, ps.code_manifest, ps.architecture
@@ -390,27 +480,39 @@ class IntegrationAgent(BaseAgent):
             )
         except Exception as exc:
             logger.error("[IntegrationAgent] repair LLM call failed for %s: %s", filepath, exc)
-            return file_errors
+            return RepairRound(file_errors, False)
 
         try:
             data = self.extract_json(raw)
         except Exception as exc:
             logger.error("[IntegrationAgent] repair reply not JSON for %s: %s", filepath, exc)
-            return file_errors
+            return RepairRound(file_errors, False)
+        if not isinstance(data, dict):
+            logger.error("[IntegrationAgent] repair reply for %s is not a JSON object", filepath)
+            return RepairRound(file_errors, False)
+
+        for dismissal in _false_positives(data, file_errors):
+            logger.info(
+                "[IntegrationAgent] %s: [%s] dismissed as a false positive: %s",
+                filepath, dismissal.finding.check, dismissal.reason,
+            )
+            dismissed.append(dismissal)
+        open_errors = [f for f in file_errors if not _is_dismissed(f, dismissed)]
 
         code = str(data.get("code", "") or "").strip()
         if not code:
-            logger.warning("[IntegrationAgent] repair reply for %s has no code", filepath)
-            return file_errors
+            if open_errors:
+                logger.warning("[IntegrationAgent] repair reply for %s has no code", filepath)
+            return RepairRound(open_errors, False)
 
         try:
             written = self.workspace.write(filepath, code, on_corrupt=refuse)
         except Exception as exc:
             logger.error("[IntegrationAgent] repair write failed for %s: %s", filepath, exc)
-            return file_errors
+            return RepairRound(open_errors, False)
         if written is None:
             logger.warning("[IntegrationAgent] repair write refused (corrupt) for %s", filepath)
-            return file_errors
+            return RepairRound(open_errors, False)
 
         ps.record_repaired(filepath, written)
         files[filepath] = written
@@ -419,11 +521,13 @@ class IntegrationAgent(BaseAgent):
             rechecked = run_all_checks(files, ps.code_manifest, ps.architecture)
         except Exception as exc:
             logger.error("[IntegrationAgent] re-check crashed for %s: %s", filepath, exc)
-            return file_errors          # keep the pre-repair findings as survivors
-        return [
+            return RepairRound(open_errors, True)   # keep the pre-repair findings as survivors
+        return RepairRound([
             f for f in rechecked
-            if f.file == filepath and f.severity == FindingSeverity.ERROR
-        ]
+            if f.file == filepath
+            and f.severity == FindingSeverity.ERROR
+            and not _is_dismissed(f, dismissed)
+        ], True)
 
     # ── Repair prompt ──────────────────────────────────────────────────
 
@@ -438,15 +542,21 @@ class IntegrationAgent(BaseAgent):
         """Repair prompt: task, findings with line numbers, file content, contract excerpt."""
         lines = [
             f"The file `{filepath}` failed the Integration Agent's static checks.",
-            "Fix every finding below and return the FULL corrected file content.",
-            'Reply with a single JSON object: {"filepath": "<path>", "code": "<full corrected file>"}.',
+            "Fix every real finding below at its cause and return the FULL corrected file content.",
+            f"Reply with a single JSON object: {_REPAIR_REPLY_FORMAT}.",
             "Change only what the findings require; keep everything else identical.",
+            "If a finding is a false positive (the checker is wrong, the code is right), list its "
+            "number in false_positives with the reason instead of changing the code; omit \"code\" "
+            "when every finding is a false positive.",
             "",
-            "## Findings (fix ALL of these)",
+            "## Forbidden workarounds",
+            *(f"- {ban}" for ban in _REPAIR_BANS),
+            "",
+            "## Findings (fix or dismiss ALL of these)",
         ]
-        for f in file_errors:
+        for number, f in enumerate(file_errors, start=1):
             location = f"line {f.line}" if f.line else "file"
-            lines.append(f"- [{f.check}] {location}: {f.message}")
+            lines.append(f"{number}. [{f.check}] {location}: {f.message}")
 
         lines += ["", "## Current file content"]
         ext = os.path.splitext(filepath)[1].lstrip(".")
