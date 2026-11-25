@@ -867,6 +867,11 @@ class SmokeCheckResult(BaseModel):
     status:  SmokeCheckStatus = SmokeCheckStatus.PASSED
     message: str = ""                                               # what was seen, or why it was skipped
     log:     str = ""                                               # the app's recent log, on failure
+    #: Why the app failed to start, when it did: "install" (the dependency install
+    #: failed; repair goes to the requirements file's owner) or "crash".
+    failure_kind: str = ""
+    #: Files the failure points at, e.g. the requirements files of an install failure.
+    failure_files: list[str] = Field(default_factory=list)
 
 
 class RuntimeResult(BaseModel):

@@ -12,3 +12,11 @@ from core.workspace import Workspace
 def workspace(tmp_path) -> Workspace:
     """A workspace rooted at a temporary directory — tests never write into the real output/."""
     return Workspace(tmp_path)
+
+
+@pytest.fixture(autouse=True)
+def no_real_runtime_verification(monkeypatch):
+    """Tests never start a real Docker container unless they ask for one: the
+    default app runner is the Docker runner, so Runtime verification is off by default."""
+    from core.config import settings
+    monkeypatch.setattr(settings, "runtime_verification", "off")

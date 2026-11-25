@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 
-from core.runtime.runner import AppRunner, RunnerUnavailable
+from core.runtime.runner import AppRunner, RunnerUnavailable, RunSpec, StartFailed
 from core.runtime.smoke_checks import health_check
 from core.state import (
     ProjectState,
@@ -50,10 +50,16 @@ def verify_runtime(
     checks: list[SmokeCheckResult] = []
     try:
         try:
-            runner.start(workspace)
+            runner.start(workspace, RunSpec.from_state(state))
         except RunnerUnavailable as exc:
             logger.warning("[Runtime] Skipped: %s", exc.reason)
             return skipped(exc.reason)
+        except StartFailed as exc:
+            check = _failed("health", f"the app failed to start ({exc.kind}): {exc}", runner)
+            check.log = exc.log or check.log
+            check.failure_kind, check.failure_files = exc.kind, exc.files
+            checks.append(check)
+            return _result(checks)
         except Exception as exc:
             checks.append(_failed("health", f"the app failed to start: {type(exc).__name__}: {exc}", runner))
             return _result(checks)
