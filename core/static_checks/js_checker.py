@@ -20,7 +20,10 @@ different method — is an error finding. Candidates exist because a template
 literal's leading interpolation is ambiguous: `${BASE}/todos` (base-URL
 prefix) and `/${id}/todos` (leading path parameter) are structurally
 identical, so both readings are tried and any-match wins — no false positives
-at the cost of missing an error only when one reading matches.
+at the cost of missing an error only when one reading matches. Top-level
+string constants (`const API_BASE = '/api'`) are resolved, and a reading
+whose leading base URL could not be resolved may match a known path by suffix
+(see "URL normalization" below).
 
 Calls whose URL cannot be statically resolved (a bare variable, a function
 call) are skipped rather than guessed. The URL check runs when there is
@@ -44,7 +47,6 @@ from core.static_checks.http_paths import (
     contract_index,
     normalize_path,
     path_shape,
-    serves,
     shapes_match,
 )
 from core.static_checks.route_checker import extract_backend_routes
@@ -176,6 +178,38 @@ class FrontendCall(NamedTuple):
     line: int
     method: str
     candidates: list[str]   # normalized path readings, best first
+    #: Candidates read with a leading base URL dropped: only the tail of the
+    #: real path, so they may match a known path by suffix (see call_served).
+    base_dropped: frozenset[str] = frozenset()
+
+
+def call_served(call: FrontendCall, index: HTTPIndex) -> bool:
+    """True when *index* defines the call's method on a path one of its
+    candidates can be: by shape, or, for a candidate whose leading base URL
+    was dropped, as a suffix of a known path (`${API_BASE}/todos` reaches
+    /api/todos when API_BASE is not a resolvable constant)."""
+    return any(
+        call.method in methods
+        for path in call.candidates
+        for known, methods in index.items()
+        if _reading_matches(path_shape(path), path in call.base_dropped, known)
+    )
+
+
+def _reading_matches(shape: PathShape, base_dropped: bool, known: PathShape) -> bool:
+    """Shape match, or a suffix match for a base-dropped reading.
+
+    A suffix must carry at least one literal segment: a bare parameter tail
+    (`${base}/${id}`) would otherwise reach every parameterised path.
+    """
+    if shapes_match(shape, known):
+        return True
+    return (
+        base_dropped
+        and 0 < len(shape) < len(known)
+        and any(segment != PATH_SLOT for segment in shape)
+        and shapes_match(shape, known[len(known) - len(shape):])
+    )
 
 
 def extract_frontend_calls(files: dict[str, str]) -> list[FrontendCall]:
@@ -203,11 +237,16 @@ def _frontend_calls(tree: Any, helpers: "_Helpers"):
         if node.type != "CallExpression" or id(node) in helpers.forwarding:
             continue
         url_expr, method = _call_info(node)
+        prefix: str | None = ""
         if url_expr is None:
-            url_expr, method = _helper_call_info(node, helpers.specs)
-        candidates = _path_candidates(url_expr)
-        if candidates and method:
-            yield FrontendCall("", _node_line(node), method, candidates)
+            url_expr, method, prefix = _helper_call_info(node, helpers.specs)
+        readings = _path_readings(url_expr, helpers.consts, prefix)
+        if readings and method:
+            yield FrontendCall(
+                "", _node_line(node), method,
+                [path for path, _ in readings],
+                frozenset(path for path, dropped in readings if dropped),
+            )
 
 
 # ── Contract matching ────────────────────────────────────────────────────────
@@ -222,9 +261,9 @@ def _check_urls(
     findings: list[StaticFinding] = []
     for call in _frontend_calls(tree, helpers):
         candidates, method = call.candidates, call.method
-        if _any_candidate_matches(candidates, method, targets):
+        if call_served(call, targets):
             continue
-        methods_on_path = _methods_on_any_candidate(candidates, targets)
+        methods_on_path = _methods_on_any_candidate(call, targets)
         line = call.line
         if methods_on_path:
             message = (
@@ -247,25 +286,13 @@ def _check_urls(
     return findings
 
 
-def _any_candidate_matches(
-    candidates: list[str],
-    method: str,
-    targets: HTTPIndex,
-) -> bool:
-    """True when any path candidate matches a contract or implemented route."""
-    return any(serves(targets, method, path_shape(path)) for path in candidates)
-
-
-def _methods_on_any_candidate(
-    candidates: list[str],
-    targets: HTTPIndex,
-) -> list[str]:
-    """Methods contracts or routes define on any path shape a candidate could be."""
+def _methods_on_any_candidate(call: FrontendCall, targets: HTTPIndex) -> list[str]:
+    """Methods contracts or routes define on any path a candidate could be."""
     methods: set[str] = set()
-    for path in candidates:
+    for path in call.candidates:
         shape = path_shape(path)
         for known, known_methods in targets.items():
-            if shapes_match(shape, known):
+            if _reading_matches(shape, path in call.base_dropped, known):
                 methods.update(known_methods)
     return sorted(methods)
 
@@ -340,8 +367,10 @@ def _object_property(obj: Any, key: str) -> Any | None:
 # is never mistaken for a helper named `get`. The fetch call inside a helper
 # that forwards the helper's parameter as its URL is not itself a frontend
 # call — its path is only known at the helper's call sites.
-# Only the call-site path is matched — any prefix the helper adds is treated as
-# a base URL, like a template literal's leading interpolation.
+# The prefix the helper puts before the path (`${API_BASE}${path}` with a
+# top-level `const API_BASE = '/api'`) is applied when it is static, with a
+# second reading without it, like a leading constant; an unknown prefix is
+# dropped as a base URL.
 
 #: How a helper's HTTP method is decided:
 #: ("literal", METHOD) | ("arg", index, default) | ("options", index, default).
@@ -354,11 +383,13 @@ _CalleeKey = tuple
 class _HelperSpec(NamedTuple):
     path_index: int          # argument position carrying the URL path
     method: _MethodSpec      # how the HTTP method is derived from the arguments
+    prefix: str | None = ""  # static text put before the path; None when unknown
 
 
 class _Helpers(NamedTuple):
     specs: dict[_CalleeKey, _HelperSpec]   # callee key → helper spec
     forwarding: set[int]                   # id() of calls forwarding a parameter as URL
+    consts: dict[str, str]                 # top-level string constants by name
 
 
 class _Function(NamedTuple):
@@ -377,6 +408,7 @@ _OWNER_TYPES = {"ClassDeclaration", "ClassExpression", "ObjectExpression"}
 def _find_request_helpers(trees) -> _Helpers:
     """Request helpers defined in *trees*, by callee key; `fetch` itself included."""
     trees = list(trees)
+    consts = _top_level_constants(trees)
     instances = _class_instances(trees)
     functions = [
         _prepare_function(keys, params, body)
@@ -390,7 +422,7 @@ def _find_request_helpers(trees) -> _Helpers:
         for fn in functions:
             if all(key in specs for key in fn.keys):
                 continue
-            spec = _derive_helper(fn, specs)
+            spec = _derive_helper(fn, specs, consts)
             if spec is not None:
                 for key in fn.keys:
                     specs.setdefault(key, spec)
@@ -401,7 +433,7 @@ def _find_request_helpers(trees) -> _Helpers:
         for call, key, args in fn.calls
         if _forwarded_path_index(fn, specs.get(key), args) is not None
     }
-    return _Helpers(specs, forwarding)
+    return _Helpers(specs, forwarding, consts)
 
 
 def _class_instances(trees) -> dict[str, list[str]]:
@@ -529,13 +561,43 @@ def _forwarded_path_index(
 def _derive_helper(
     fn: _Function,
     specs: dict[_CalleeKey, _HelperSpec],
+    consts: dict[str, str],
 ) -> _HelperSpec | None:
     """Spec of the function when it forwards a parameter as a known helper's URL."""
     for _call, key, args in fn.calls:
         spec = specs.get(key)
         path_index = _forwarded_path_index(fn, spec, args)
         if path_index is not None:
-            return _HelperSpec(path_index, _forward_method(spec.method, args, fn.params))
+            local = _param_prefix(args[spec.path_index], fn.params[path_index], fn, consts)
+            prefix = None if local is None or spec.prefix is None else spec.prefix + local
+            return _HelperSpec(
+                path_index, _forward_method(spec.method, args, fn.params), prefix,
+            )
+    return None
+
+
+def _param_prefix(
+    expr: Any,
+    param: str | None,
+    fn: _Function,
+    consts: dict[str, str],
+) -> str | None:
+    """Static text URL *expr* puts before parameter *param*; None when unknown."""
+    for _ in range(4):                   # follow a local variable to its value
+        if expr is None or expr.type != "Identifier" or expr.name == param:
+            break
+        expr = fn.local_values.get(expr.name)
+    if expr is None:
+        return None
+    visible = {name: value for name, value in consts.items() if name not in fn.params}
+    text = ""
+    for part in _flatten(expr, visible):
+        if part[0] == "text":
+            text += part[1]
+        elif part[1].type == "Identifier" and part[1].name == param:
+            return text
+        else:
+            return None
     return None
 
 
@@ -650,70 +712,164 @@ def _options_spec(expr: Any, params: list[str | None], default: str) -> _MethodS
 def _helper_call_info(
     call: Any,
     specs: dict[_CalleeKey, _HelperSpec],
-) -> tuple[Any, str | None]:
-    """(URL expression, HTTP method) for a call through a request helper."""
+) -> tuple[Any, str | None, str | None]:
+    """(URL expression, HTTP method, helper prefix) for a call through a request helper."""
     spec = specs.get(_callee_key(call.callee))
     args = list(call.arguments or [])
     if spec is None or spec.path_index >= len(args):
-        return None, None
+        return None, None, ""
     method = _forward_method(spec.method, args, [])
-    return args[spec.path_index], method[1]
+    return args[spec.path_index], method[1], spec.prefix
 
 
 # ── URL normalization ────────────────────────────────────────────────────────
+#
+# A URL expression is flattened into parts — static text (string literals,
+# template quasis, and top-level string constants such as
+# `const API_BASE = '/api'`) and unresolved expressions — and read into one or
+# more raw paths:
+#
+# - a leading constant is substituted, and a second reading drops it, since a
+#   base-URL constant may be a prefix the backend routes do not carry;
+# - a leading unresolved expression (`${base}/todos`, `base + '/todos'`) is
+#   dropped as a base URL; a template additionally reads it as a parameter;
+# - an unresolved expression after a "/" is a parameter slot (`/todos/${id}`,
+#   `'/todos/' + id`); elsewhere a template reads it as a slot and a
+#   concatenation drops it;
+# - a constant base followed straight by an unresolved expression
+#   (`API_BASE + endpoint`) has no static path, so that reading is discarded.
+#
+# A reading whose leading base URL was dropped is marked: it is only the tail
+# of the real path, so matching may accept it as a suffix of a known path.
+
+#: One flattened URL part: ("text", str, from_constant) or ("expr", node, origin),
+#: origin "template" or "concat".
+_Part = tuple
+#: One raw URL reading: (text, base dropped, text so far is only a leading constant).
+_Reading = tuple[str, bool, bool]
 
 
-def _path_candidates(expr: Any) -> list[str]:
-    """Normalized path readings of a URL expression, best first.
+def _top_level_constants(trees) -> dict[str, str]:
+    """{name: string value} of top-level `const` strings across *trees*.
 
-    Empty list = statically unresolvable as a standalone URL. A template
-    literal yields one reading per interpretation of its leading
-    interpolation (base-URL prefix, or path parameter); other expressions
-    yield at most one.
+    A value may be a string literal, or a template literal / concatenation
+    built only from literals and other such constants. A name declared with
+    different values in different files is dropped.
     """
+    inits: dict[str, list[Any]] = {}
+    for tree in trees:
+        for stmt in getattr(tree, "body", None) or []:
+            decl = stmt.declaration if stmt.type == "ExportNamedDeclaration" else stmt
+            if getattr(decl, "type", None) != "VariableDeclaration" or decl.kind != "const":
+                continue
+            for d in decl.declarations or []:
+                if d.id.type == "Identifier" and d.init is not None:
+                    inits.setdefault(d.id.name, []).append(d.init)
+    values: dict[str, str] = {}
+    conflicting: set[str] = set()
+    changed = True
+    while changed:                       # constants may build on constants
+        changed = False
+        for name, exprs in inits.items():
+            if name in values or name in conflicting:
+                continue
+            resolved = [_static_text(e, values) for e in exprs]
+            if any(r is None for r in resolved):
+                continue
+            if len(set(resolved)) > 1:
+                conflicting.add(name)
+                continue
+            values[name] = resolved[0]
+            changed = True
+    return values
+
+
+def _static_text(expr: Any, consts: dict[str, str]) -> str | None:
+    """The full string value of *expr* when every part is static; else None."""
+    parts = _flatten(expr, consts)
+    if not parts or any(part[0] != "text" for part in parts):
+        return None
+    return "".join(part[1] for part in parts)
+
+
+def _flatten(expr: Any, consts: dict[str, str], origin: str = "concat") -> list[_Part]:
+    """*expr* as a sequence of static text and unresolved expression parts."""
+    if expr.type == "Literal" and isinstance(expr.value, str):
+        return [("text", expr.value, False)]
+    if expr.type == "Identifier" and expr.name in consts:
+        return [("text", consts[expr.name], True)]
+    if expr.type == "TemplateLiteral":
+        parts: list[_Part] = []
+        expressions = list(expr.expressions or [])
+        for index, quasi in enumerate(expr.quasis or []):
+            if quasi.value.raw:
+                parts.append(("text", quasi.value.raw, False))
+            if index < len(expressions):
+                parts.extend(_flatten(expressions[index], consts, "template"))
+        return parts
+    if expr.type == "BinaryExpression" and expr.operator == "+":
+        return _flatten(expr.left, consts) + _flatten(expr.right, consts)
+    return [("expr", expr, origin)]
+
+
+def _raw_readings(expr: Any, consts: dict[str, str]) -> list[_Reading]:
+    """Raw (unnormalized) path readings of URL *expr*; see the section notes."""
     if expr is None:
         return []
-    if expr.type == "Literal" and isinstance(expr.value, str):
-        return _dedupe_paths([normalize_path(expr.value)])
-    if expr.type == "TemplateLiteral":
-        readings = [
-            _template_raw(expr, leading_is_parameter=leading)
-            for leading in (False, True)
-        ]
-        return _dedupe_paths(normalize_path(raw) for raw in readings)
-    if expr.type == "BinaryExpression" and getattr(expr.operator, "operator", expr.operator) == "+":
-        lefts = _path_candidates(expr.left) or [""]
-        rights = _path_candidates(expr.right) or [""]
-        return _dedupe_paths(normalize_path(left + right) for left in lefts for right in rights)
-    return []
+    readings: list[_Reading] = [("", False, False)]
+    for part in _flatten(expr, consts):
+        next_readings: list[_Reading] = []
+        for text, dropped, const_only in readings:
+            if part[0] == "text":
+                _, value, from_const = part
+                if not text and from_const:          # leading constant: maybe a base URL
+                    next_readings.append((value, dropped, True))
+                    if value:
+                        next_readings.append(("", True, False))
+                else:
+                    next_readings.append((text + value, dropped, const_only and from_const))
+                continue
+            origin = part[2]
+            if not text:                             # leading unresolved: a base URL...
+                next_readings.append(("", True, False))
+                if origin == "template":             # ...or a leading path parameter
+                    next_readings.append((PATH_SLOT, dropped, False))
+            elif text.endswith("/"):
+                next_readings.append((text + PATH_SLOT, dropped, False))
+            elif const_only:
+                continue                             # base constant + unknown path
+            elif origin == "template":
+                next_readings.append((text + PATH_SLOT, dropped, False))
+            else:
+                next_readings.append((text, dropped, const_only))
+        readings = next_readings
+    return readings
 
 
-def _dedupe_paths(paths) -> list[str]:
-    """Order-preserving dedupe; drops None (normalization failed) entries."""
-    seen: list[str] = []
-    for path in paths:
-        if path and path not in seen:
-            seen.append(path)
-    return seen
+def _path_readings(
+    expr: Any,
+    consts: dict[str, str],
+    prefix: str | None = "",
+) -> list[tuple[str, bool]]:
+    """Normalized (path, base dropped) readings of a URL expression, best first.
 
-
-def _template_raw(template: Any, leading_is_parameter: bool) -> str:
-    """Raw text of a template literal; interpolations become {P} parameters.
-
-    The first interpolation is ambiguous — it is a base-URL prefix in
-    `${API_BASE}/todos` and a path parameter in `/${id}/todos`, which are
-    structurally identical — so *leading_is_parameter* selects the reading:
-    False drops it, True keeps it as a parameter. Later interpolations are
-    always parameters.
+    *prefix* is what a request helper puts before the call-site path: "" for
+    none, the static text when known, None when unknown (dropped as a base
+    URL). A known prefix yields readings without and with it, the call-site
+    path first. Empty list = statically unresolvable as a standalone URL.
     """
-    pieces: list[str] = []
-    expressions = list(getattr(template, "expressions", []) or [])
-    for index, quasi in enumerate(getattr(template, "quasis", []) or []):
-        pieces.append(quasi.value.raw or "")
-        if index < len(expressions):
-            if "".join(pieces):                    # path text precedes → mid-path parameter
-                pieces.append(PATH_SLOT)
-            elif leading_is_parameter:             # leading interpolation read as a parameter
-                pieces.append(PATH_SLOT)
-            # else: leading interpolation read as a base-URL prefix → dropped
-    return "".join(pieces)
+    raws: list[tuple[str, bool]] = []
+    for text, dropped, _ in _raw_readings(expr, consts):
+        if prefix is None:
+            raws.append((text, True))
+        elif prefix:                     # the call-site path first: messages name it
+            raws.append((text, True))
+            raws.append((prefix + text, dropped))
+        else:
+            raws.append((text, dropped))
+    paths: dict[str, bool] = {}
+    for text, dropped in raws:
+        path = normalize_path(text)
+        if path:
+            paths[path] = paths.get(path, False) or dropped
+    return list(paths.items())

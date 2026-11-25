@@ -297,3 +297,73 @@ class TestRequestHelperScope:
         findings = _url_findings(files)
         assert len(findings) == 1
         assert "GET /ghosts" in findings[0].message
+
+
+def _candidates(js: str) -> list[list[str]]:
+    from core.static_checks.js_checker import extract_frontend_calls
+    return [call.candidates for call in extract_frontend_calls({"output/frontend/app.js": js})]
+
+
+class TestBaseUrlConstants:
+    def test_template_with_top_level_base_const_resolves_to_full_path(self):
+        cands = _candidates("const API_BASE = '/api';\nfetch(`${API_BASE}/todos`);\n")
+        assert cands and cands[0][0] == "/api/todos"
+
+    def test_concatenated_parameter_after_slash_is_a_slot(self):
+        cands = _candidates(
+            "const API_BASE = '/api';\n"
+            "function t(id) { return fetch(API_BASE + '/todos/' + id, {method: 'PATCH'}); }\n"
+        )
+        assert cands and cands[0][0] == "/api/todos/{}"
+
+    def test_unresolved_base_concatenation_keeps_parameter_slot(self):
+        cands = _candidates("fetch(window.API_BASE + '/todos/' + id);\n")
+        assert cands == [["/todos/{}"]]
+
+    def test_url_const_resolves(self):
+        cands = _candidates("const URL = '/api/todos';\nfetch(URL, {method: 'POST'});\n")
+        assert cands and cands[0][0] == "/api/todos"
+
+    def test_template_const_built_from_other_const_resolves(self):
+        cands = _candidates(
+            "const API_BASE = '/api';\nconst TODOS = `${API_BASE}/todos`;\nfetch(TODOS);\n"
+        )
+        assert cands and cands[0][0] == "/api/todos"
+
+    def test_request_helper_prefix_const_is_applied(self):
+        cands = _candidates(
+            "const API_BASE = '/api';\n"
+            "async function request(path, options = {}) {\n"
+            "  return fetch(`${API_BASE}${path}`, options);\n"
+            "}\n"
+            "request('/todos');\n"
+        )
+        assert len(cands) == 1 and "/api/todos" in cands[0]
+
+    def test_base_const_calls_match_full_contract_paths(self):
+        files = {"output/frontend/app.js": (
+            "const API_BASE = '/api';\n"
+            "fetch(`${API_BASE}/todos`);\n"
+            "fetch(`${API_BASE}/todos`, {method: 'POST'});\n"
+            "function t(id) { return fetch(API_BASE + '/todos/' + id, {method: 'PATCH'}); }\n"
+        )}
+        contracts = [("GET", "/api/todos"), ("POST", "/api/todos"), ("PATCH", "/api/todos/{id}")]
+        assert _url_findings(files, contracts) == []
+
+    def test_wrong_path_after_resolved_base_is_still_flagged(self):
+        files = {"output/frontend/app.js": "const API_BASE = '/api';\nfetch(`${API_BASE}/ghosts`);\n"}
+        findings = _url_findings(files, [("GET", "/api/todos")])
+        assert len(findings) == 1
+        assert "/api/ghosts" in findings[0].message
+
+    def test_unresolved_base_matches_contract_by_suffix(self):
+        files = {"output/frontend/app.js": "fetch(`${window.API_BASE}/todos`);\n"}
+        assert _url_findings(files, [("GET", "/api/todos")]) == []
+
+    def test_resolved_base_with_unknown_path_is_skipped(self):
+        files = {"output/frontend/app.js": (
+            "const API_BASE = '/api';\n"
+            "function go(endpoint) { return fetch(API_BASE + endpoint); }\n"
+            "function go2(endpoint) { return fetch(`${API_BASE}${endpoint}`); }\n"
+        )}
+        assert _url_findings(files, [("GET", "/api/todos")]) == []
