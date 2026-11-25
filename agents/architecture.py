@@ -272,7 +272,7 @@ def _validated_contracts(raw: Any) -> list[APIContract]:
             response_body = {str(k): str(v) for k, v in res_body.items()} if isinstance(res_body, dict) else {},
             success_status   = _success_status(item.get("success_status")),
             errors           = _error_cases(item.get("errors")),
-            used_by_frontend = bool(item.get("used_by_frontend", False)),
+            used_by_frontend = _flag(item.get("used_by_frontend")),
         ))
     return valid
 
@@ -284,6 +284,13 @@ def _success_status(raw: Any) -> int:
     except (TypeError, ValueError):
         return 200
     return status if 200 <= status <= 299 else 200
+
+
+def _flag(raw: Any) -> bool:
+    """True only for True or the strings "true"/"1"/"yes" (any case); "false" stays False."""
+    if isinstance(raw, bool):
+        return raw
+    return isinstance(raw, str) and raw.strip().lower() in ("true", "1", "yes")
 
 
 def _error_cases(raw: Any) -> list[APIErrorCase]:
@@ -308,8 +315,12 @@ HEALTH_CONTRACT = APIContract(
 
 
 def with_health_route(contracts: list[APIContract]) -> list[APIContract]:
-    """The contracts with GET /health appended when they lack it; unchanged otherwise."""
-    if any(c.method == "GET" and c.path.rstrip("/") == "/health" for c in contracts):
+    """The contracts with GET /health appended when they lack it; unchanged otherwise.
+
+    No contracts means the contracts call failed: return them empty rather than
+    hide the failure behind a lone /health.
+    """
+    if not contracts or any(c.method == "GET" and c.path.rstrip("/") == "/health" for c in contracts):
         return contracts
     return [*contracts, HEALTH_CONTRACT.model_copy(deep=True)]
 

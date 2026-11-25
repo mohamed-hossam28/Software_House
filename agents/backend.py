@@ -14,7 +14,7 @@ from typing import Any
 from agents.coding_loop import CodingAgent, CodingProfile, FileContext, filter_api_contracts_by_relevance
 from agents.schemas.backend import BackendSchema
 from core.entity_contract import render_entity_contract
-from core.state import PersistenceContract, backend_persistence_rules, render_persistence_contract
+from core.state import APIContract, PersistenceContract, backend_persistence_rules, render_persistence_contract
 
 DEFAULT_BACKEND_TECH = "FastAPI (Python 3.12)"
 
@@ -76,14 +76,13 @@ def _api_contracts(ctx: FileContext) -> str:
             f"  Request Body: {c.request_body}\n"
             f"  Response Body: {c.response_body}\n"
             f"  Success status: {c.success_status}\n"
-            f"  Errors: {_error_cases(c)}"
+            f"  Errors: {_fmt_errors(c)}"
         )
     return "\n".join(lines)
 
 
-def _error_cases(contract: Any) -> str:
-    cases = getattr(contract, "errors", None) or []
-    return "; ".join(f"{e.status} when {e.condition}" for e in cases) or "(none)"
+def _fmt_errors(contract: APIContract) -> str:
+    return "; ".join(f"{e.status} when {e.condition}" for e in contract.errors) or "(none)"
 
 
 def _layer_rules(ctx: FileContext) -> str:

@@ -158,9 +158,15 @@ def _fmt_api_contracts(contracts: list[APIContract]) -> str:
             f"  {lock} {c.method:7} {c.path}\n"
             f"         desc         : {c.description}\n"
             f"         request_body : {c.request_body}\n"
-            f"         response_body: {c.response_body}"
+            f"         response_body: {c.response_body}\n"
+            f"         success      : {c.success_status}\n"
+            f"         errors       : {_fmt_errors(c)}"
         )
     return "\n".join(lines)
+
+
+def _fmt_errors(contract: APIContract) -> str:
+    return "; ".join(f"{e.status} when {e.condition}" for e in contract.errors) or "(none)"
 
 
 def _extract_table_names(schema_overview: str) -> str:
@@ -716,7 +722,9 @@ def _inject_router_task(
     # Module name from the first contract path segment (e.g. /api/todos → todos).
     module_name = ""
     for c in arch.api_contracts:
-        segs = [s for s in c.path.strip("/").split("/") if s and s != "api"]
+        if c.method.upper() == "GET" and c.path.rstrip("/") == "/health":
+            continue  # the pipeline-added health check names no feature module
+        segs =[s for s in c.path.strip("/").split("/") if s and s != "api"]
         cand = re.sub(r"[^a-zA-Z0-9_]", "", segs[0]) if segs else ""
         if cand:
             module_name = cand
@@ -729,7 +737,8 @@ def _inject_router_task(
 
     contracts_block = "\n".join(
         f"- {c.method.upper()} {c.path}  "
-        f"request={c.request_body or None}  response={c.response_body or None}"
+        f"request={c.request_body or None}  response={c.response_body or None}  "
+        f"success={c.success_status}  errors={_fmt_errors(c)}"
         for c in arch.api_contracts
     )
     tid = _next_task_id("be", existing_ids)

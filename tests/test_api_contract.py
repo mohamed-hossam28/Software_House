@@ -64,11 +64,11 @@ def test_an_error_case_needs_an_error_status_and_a_condition(error):
 
 def test_architecture_schema_validates_the_new_fields():
     parsed = APIContractsSchema.model_validate({"api_contracts": [GET_TODO]})
-    assert parsed.api_contracts[0].errors[0].status == 404
+    assert parsed.api_contracts[0].errors[0]["status"] == 404
 
-    bad = dict(GET_TODO, errors=[{"status": "not a status", "condition": "x"}])
-    with pytest.raises(ValidationError):
-        APIContractsSchema.model_validate({"api_contracts": [bad]})
+    # Lenient: a bad field must not fail the whole sub-call; the architect sanitises it.
+    bad = dict(GET_TODO, success_status=301, errors=[{"status": "not a status", "condition": "x"}])
+    assert len(APIContractsSchema.model_validate({"api_contracts": [bad]}).api_contracts) == 1
 
 
 # ── Architecture step ────────────────────────────────────────────────────────
@@ -125,6 +125,37 @@ def test_contract_with_health_is_unchanged():
 
     assert [(c.method, c.path) for c in arch.api_contracts] == [("GET", "/health"), ("GET", "/todos/{todo_id}")]
     assert arch.api_contracts[0].description == "Health check"
+
+
+def test_no_contracts_get_no_health_route_so_the_failure_stays_visible():
+    arch, _ = _architect([])
+
+    assert arch.api_contracts == []
+
+
+def test_bad_success_status_and_error_case_are_sanitised_not_fatal():
+    reply = dict(GET_TODO, success_status=301, errors=[
+        {"status": 200, "condition": "it worked"},
+        {"status": 404, "condition": "no todo has that id"},
+    ])
+
+    arch, _ = _architect([reply, HEALTH])
+
+    todo = next(c for c in arch.api_contracts if c.path == "/todos/{todo_id}")
+    assert todo.success_status == 200
+    assert [(e.status, e.condition) for e in todo.errors] == [(404, "no todo has that id")]
+    assert [(c.method, c.path) for c in arch.api_contracts] == [("GET", "/todos/{todo_id}"), ("GET", "/health")]
+
+
+@pytest.mark.parametrize("raw, expected", [
+    (True, True), ("true", True), ("TRUE", True), ("1", True), ("Yes", True),
+    (False, False), ("false", False), ("False", False), ("0", False), ("no", False), (None, False),
+])
+def test_used_by_frontend_reads_strings_by_meaning(raw, expected):
+    arch, _ = _architect([dict(GET_TODO, used_by_frontend=raw)])
+
+    todo = next(c for c in arch.api_contracts if c.path == "/todos/{todo_id}")
+    assert todo.used_by_frontend is expected
 
 
 def test_contracts_prompt_asks_for_the_new_fields_and_forbids_a_static_asset_route():
