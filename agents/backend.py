@@ -43,6 +43,7 @@ Your job is to generate the complete source code for a backend file and its mani
 9. If the project has a frontend, the entrypoint serves the frontend directory (`../frontend` from the backend root)
    at `/`, registered after every API route (FastAPI: `app.mount("/", StaticFiles(directory=..., html=True))` last).
    The HTML links its assets with relative paths, so never serve them only under `/static/...` or per-file routes.
+10. Do NOT write tests (no test functions, test classes or test fixtures): the Test agent owns the test suite.
 Return JSON: {{"code":"<full source>","classes":[{{"name":"<class name>","arguments":[{{"name":"<param>","type":"<type>","default":""}}],"docstring":"<desc>"}}],"functions":[{{"name":"<func name>","arguments":[{{"name":"<param>","type":"<type>","default":""}}],"return_type":"<type>","docstring":"<desc>"}}]}}
 
 {persistence}

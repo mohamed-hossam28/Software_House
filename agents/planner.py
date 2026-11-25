@@ -73,6 +73,8 @@ Layer roots (fixed — every path MUST start with one of them):
 - frontend/ — every frontend file, including package manifest and bundler config. The entrypoint
   is frontend/index.html.
 - Do NOT plan a README: it is written after integration from the final files.
+- Do NOT plan test files (no tests/ folder, test_*.py, *_test.py or conftest.py): the Test agent
+  owns the one test suite.
 
 Frontend serving (fixed convention):
 - backend/main.py serves the frontend directory at `/` with StaticFiles(html=True)
@@ -283,11 +285,27 @@ def _is_readme(path: str) -> bool:
     return os.path.basename(path or "").lower().startswith("readme")
 
 
-def _drop_readmes(
+def _is_backend_test(path: str) -> bool:
+    """True for a backend test file — the Test agent owns the one test suite, never the plan."""
+    if not (path or "").startswith(BACKEND_ROOT):
+        return False
+    name = os.path.basename(path).lower()
+    in_tests_dir = any(part in ("tests", "test") for part in path[len(BACKEND_ROOT):].split("/")[:-1])
+    return (
+        in_tests_dir or name.startswith("test_") or name.startswith("conftest")
+        or name.endswith("_test.py")
+    )
+
+
+def _drop_unplanned_files(
     tasks: list[Task], manifest_files: dict[str, FileManifest],
 ) -> tuple[list[Task], dict[str, FileManifest]]:
-    """Remove any README the skeleton planned, with its task and the dependencies on it."""
-    dropped = {fm.task_id for path, fm in manifest_files.items() if _is_readme(path)}
+    """Remove files the plan never owns — a README (written by the Docs agent) and backend
+    test files (owned by the Test agent) — with their tasks and the dependencies on them."""
+    dropped = {
+        fm.task_id for path, fm in manifest_files.items()
+        if _is_readme(path) or _is_backend_test(path)
+    }
     if not dropped:
         return tasks, manifest_files
     kept = {p: fm for p, fm in manifest_files.items() if fm.task_id not in dropped}
@@ -1143,8 +1161,9 @@ class PlannerAgent(BaseAgent):
             logger.error("[PlannerAgent] %s", e)
             ps.log_error(self.name, e)
 
-        # The README is the docs node's job, written from the final files.
-        tasks, manifest_files = _drop_readmes(tasks, manifest_files)
+        # The README is the docs node's job, written from the final files; backend
+        # tests are the Test agent's.
+        tasks, manifest_files = _drop_unplanned_files(tasks, manifest_files)
 
         # The skeleton's own entrypoint/connection module (e.g. under app/) take
         # the fixed paths, so the steps below never plan a second one.

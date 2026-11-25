@@ -400,6 +400,53 @@ def test_a_readme_in_the_skeleton_is_dropped_from_the_plan():
     assert "be-009" not in {t.id for t in state.tasks.tasks}
 
 
+# ── Backend tests belong to the Test agent, not the plan ──────────────────────
+
+def _backend_test_files(state: ProjectState) -> list[str]:
+    return [
+        p for p in state.code_manifest.files
+        if p.startswith("output/backend/") and (
+            "/tests/" in p or p.rsplit("/", 1)[-1].startswith(("test_", "conftest"))
+            or p.endswith("_test.py")
+        )
+    ]
+
+
+def test_skeleton_prompt_tells_the_planner_not_to_plan_tests():
+    fake = scripted_planner()
+    PlannerAgent(provider=fake).run(_make_state())
+
+    assert "Do NOT plan test files" in fake.requests[0].system_prompt
+
+
+def test_backend_test_files_in_the_skeleton_are_dropped_from_the_plan():
+    skeleton = {"skeleton": TODO_SKELETON["skeleton"] + [
+        {"id": "be-010", "agent": "backend", "title": "Todo API tests",
+         "description": "pytest suite for the todo routes.", "file": "backend/tests/test_todos.py",
+         "exports": [], "imports_from": {"backend/main.py": ["app"]}},
+        {"id": "be-011", "agent": "backend", "title": "Test fixtures",
+         "description": "pytest fixtures.", "file": "backend/conftest.py",
+         "exports": ["client"], "imports_from": {}},
+        {"id": "be-012", "agent": "backend", "title": "Service tests",
+         "description": "Unit tests.", "file": "backend/services/todo_test.py",
+         "exports": [], "imports_from": {"backend/conftest.py": ["client"]}},
+    ]}
+    state = _make_state()
+    PlannerAgent(provider=scripted_planner(skeleton)).run(state)
+
+    assert _backend_test_files(state) == []
+    ids = {t.id for t in state.tasks.tasks}
+    assert not ids & {"be-010", "be-011", "be-012"}
+    assert all(d in ids for t in state.tasks.tasks for d in t.depends_on)
+
+
+def test_planner_output_has_no_backend_test_files():
+    state = _make_state()
+    PlannerAgent(provider=scripted_planner()).run(state)
+
+    assert _backend_test_files(state) == []
+
+
 # ── Frontend serving convention ───────────────────────────────────────────────
 
 def test_skeleton_prompt_carries_the_frontend_serving_convention():
