@@ -265,6 +265,77 @@ class TestCheckSql:
         assert check_sql(files, None, make_architecture("PostgreSQL")) == []
 
 
+class TestWhatCountsAsSql:
+    """Only real SQL statements in Python strings are checked as SQL."""
+
+    def check(self, code: str):
+        files = {
+            "output/backend/alembic/versions/001_init.sql": MIGRATION_SQL,
+            "output/backend/app/services/todos.py": code,
+        }
+        return check_sql(files, None, make_architecture("PostgreSQL"))
+
+    def test_docstrings_are_never_sql(self):
+        code = (
+            '"""Delete from the todo store and update its counters."""\n'
+            'class TodoService:\n'
+            '    """Select a todo from the list."""\n'
+            '    def create(self):\n'
+            '        """Insert a new todo into the database."""\n'
+            '    def remove(self):\n'
+            '        """Delete a todo by id."""\n'
+            '    def edit(self):\n'
+            '        """Update ghosts SET nothing."""\n'
+        )
+        assert self.check(code) == []
+
+    def test_bare_keyword_strings_are_not_sql(self):
+        code = (
+            'ACTIONS = ["update", "delete", "select", "insert"]\n'
+            'def handler(service, action):\n'
+            '    return getattr(service, "update")\n'
+        )
+        assert self.check(code) == []
+
+    def test_prose_strings_are_not_sql(self):
+        code = (
+            'MESSAGES = {\n'
+            '    "deleted": "Delete a todo permanently",\n'
+            '    "updated": "Update the title of a todo",\n'
+            '    "inserted": "Insert a new todo at the top",\n'
+            '}\n'
+        )
+        assert self.check(code) == []
+
+    def test_route_summaries_and_descriptions_are_not_sql(self):
+        code = (
+            '@router.delete("/todos/{todo_id}", summary="Delete from the todo list",\n'
+            '               description="Select a todo from the store and delete it")\n'
+            'def delete_todo(todo_id: int):\n'
+            '    raise HTTPException(status_code=404, detail="Delete from ghosts failed")\n'
+        )
+        assert self.check(code) == []
+
+    @pytest.mark.parametrize("query", [
+        "SELECT body FROM todos",
+        "INSERT INTO todos (body) VALUES (:b)",
+        "UPDATE todos SET body = :b WHERE id = :i",
+        "DELETE FROM todos WHERE body = :b",
+    ])
+    def test_real_sql_statements_in_plain_strings_are_checked(self, query):
+        findings = self.check(f'QUERY = "{query}"\n')
+        assert [f.check for f in findings] == ["sql_columns"]
+        assert "body" in findings[0].message
+
+    def test_broken_sql_statement_in_plain_string_is_checked(self):
+        findings = self.check('QUERY = "SELECT title FROM todos WHERE"\n')
+        assert [f.check for f in findings] == ["sql_parse"]
+
+    def test_text_arguments_are_always_sql(self):
+        findings = self.check('q = text("update")\n')
+        assert [f.check for f in findings] == ["sql_parse"]
+
+
 class TestRunAllChecksIntegration:
     def test_sql_findings_surface_through_pipeline(self):
         files = {

@@ -8,9 +8,12 @@ entirely: parsing its code as SQL could only produce noise.
 SQL sources — .sql files are parsed statement by statement (whole content,
 line-tracked); the contract's migration directory, when it names one, marks
 migration files the same way. Every other Python file contributes
-its SQL strings: string literals that start with a SQL statement keyword and
-the first string argument of `text(...)` calls (extracted with ast, so
-findings carry the Python source line). .sql files outside the migration
+its SQL strings (extracted with ast, so findings carry the Python source
+line): the first string argument of `text(...)` calls, always, and any other
+string literal with SQL statement structure — `SELECT <columns> FROM`,
+`INSERT INTO <table> (`, `UPDATE <table> SET`, `DELETE FROM <table>` ending or
+followed by WHERE, CTEs and table DDL. Docstrings, lone keywords ("update")
+and prose ("Delete a todo", a route summary) are never SQL. .sql files outside the migration
 directory are still parsed: a parse error should never slip through.
 
 Schema — built from DDL before any query is checked: CREATE TABLE in parsed
@@ -49,9 +52,26 @@ from sqlglot.errors import ParseError
 
 from core.state import FindingSeverity, StaticFinding
 
-#: Python string literals starting with one of these are treated as SQL.
+#: A table name, optionally schema-qualified or quoted.
+_NAME = r'[\w."`\[\]]+'
+
+#: One SELECT-list item: *, a (qualified) name, parameter or literal, or a
+#: function call, optionally aliased with AS. Two bare words ("a todo") are prose.
+_SELECT_ITEM = r"(?:\*|[\w.:]+(?:\.\*)?|\w+\s*\([^()]*\))(?:\s+AS\s+\w+)?"
+
+#: Python string literals with SQL statement structure are treated as SQL.
+#: A keyword alone ("update") or a sentence ("Delete a todo") has none.
 _SQL_STATEMENT_RE = re.compile(
-    r"^\s*(select|insert|update|delete|with|create\s+(table|index)|alter\s+table|drop\s+(table|index))\b",
+    r"^\s*(?:"
+    rf"SELECT\s+(?:DISTINCT\s+)?{_SELECT_ITEM}(?:\s*,\s*{_SELECT_ITEM})*\s+FROM\s+{_NAME}"
+    rf"|INSERT\s+(?:OR\s+\w+\s+)?INTO\s+{_NAME}\s*(?:\(|VALUES\b|SELECT\b|DEFAULT\b)"
+    rf"|UPDATE\s+{_NAME}\s+SET\s"
+    rf"|DELETE\s+FROM\s+{_NAME}\s*(?:$|;|WHERE\b|RETURNING\b|USING\b)"
+    r"|WITH\s+(?:RECURSIVE\s+)?\w+\s+AS\s*\("
+    rf"|CREATE\s+(?:UNIQUE\s+)?(?:TABLE|INDEX)\s+(?:IF\s+NOT\s+EXISTS\s+)?{_NAME}\s*(?:\(|ON\b)"
+    rf"|ALTER\s+TABLE\s+{_NAME}\s+(?:ADD|DROP|RENAME|ALTER)\b"
+    rf"|DROP\s+(?:TABLE|INDEX)\s+(?:IF\s+EXISTS\s+)?{_NAME}\s*(?:$|;|CASCADE\b)"
+    r")",
     re.IGNORECASE,
 )
 
@@ -205,15 +225,23 @@ def _split_sql_statements(code: str, filepath: str) -> list[tuple[str, int, str]
 
 
 def _python_sql_strings(filepath: str, code: str) -> list[tuple[str, int, str]]:
-    """SQL strings in a Python file: statement-keyword literals + text(...) args."""
+    """SQL strings in a Python file: SQL-statement literals + text(...) args.
+
+    Docstrings (any bare string statement) are never SQL; text(...)
+    arguments always are.
+    """
     strings: list[tuple[str, int, str]] = []
     try:
         tree = ast.parse(code)
     except SyntaxError:
         return []                                # python_checker already reports this
+    docstrings = {
+        id(node.value) for node in ast.walk(tree)
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)
+    }
     for node in ast.walk(tree):
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            if _SQL_STATEMENT_RE.match(node.value):
+            if id(node) not in docstrings and _SQL_STATEMENT_RE.match(node.value):
                 strings.append((filepath, node.lineno, node.value))
         elif isinstance(node, ast.Call):
             func = node.func
