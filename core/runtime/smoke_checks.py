@@ -18,7 +18,9 @@ HEALTH_PATH = "/health"
 #: Seconds between `GET /health` attempts while the app starts.
 HEALTH_POLL_INTERVAL = 0.5
 
-#: Seconds one `GET /health` attempt may take.
+#: Seconds one `GET /health` attempt may take: the timeout an app runner's
+#: client should carry. It is not passed per request (Starlette's TestClient
+#: deprecates that).
 HEALTH_REQUEST_TIMEOUT = 5.0
 
 
@@ -34,7 +36,7 @@ def health_check(
     deadline = clock() + startup_timeout
     while True:
         try:
-            response = client.get(HEALTH_PATH, timeout=HEALTH_REQUEST_TIMEOUT)
+            response = client.get(HEALTH_PATH)
             if response.is_success:
                 return SmokeCheckResult(
                     check="health", status=SmokeCheckStatus.PASSED,

@@ -2,6 +2,7 @@ import logging
 import os
 import sys
 import json
+from datetime import datetime, timezone
 from threading import Lock
 from typing import TYPE_CHECKING, Callable
 
@@ -23,7 +24,10 @@ from agents.docs import DocsAgent
 from agents.test import TestAgent
 
 # Import core state and statuses
-from core.state import ProjectState, ProjectStatus, diff_state, final_status
+from core.state import (
+    ProjectState, ProjectStatus, RuntimeResult, RuntimeVerdict, SmokeCheckResult, SmokeCheckStatus,
+    diff_state, final_status,
+)
 from core.config import default_model_for, settings
 from core.workspace import Workspace
 from providers.llm.base import BaseLLMProvider
@@ -32,6 +36,9 @@ if TYPE_CHECKING:
     from core.runtime import AppRunner
 
 logger = logging.getLogger(__name__)
+
+#: Runtime verification's skip reason when an earlier stage already failed the run.
+RUN_ALREADY_FAILED = "run already failed"
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────────
@@ -316,25 +323,51 @@ def make_runtime_node(
     Smoke checks against it and records the runtime result in state.runtime.
     The runner is always stopped. Never fails the run.
     """
-    from core.runtime import default_app_runner, verify_runtime
+    import core.runtime
+    from core.runtime import verify_runtime
+
+    def default_app_runner() -> "AppRunner":  # looked up per call, so tests can swap the factory
+        return core.runtime.default_app_runner()
 
     mode = mode or settings.runtime_verification
     startup_timeout = settings.runtime_startup_timeout if startup_timeout is None else startup_timeout
 
     def runtime_node(state: dict) -> dict:
         logger.info("[GraphNode] Running Runtime verification (mode=%s)...", mode)
-        ps = _state_from_dict(state)
-        before = ps.model_copy(deep=True)
-        ps.runtime = verify_runtime(
-            ps, workspace, runner or default_app_runner(), mode=mode, startup_timeout=startup_timeout,
-        )
-        verdict = ps.runtime.verdict.value
-        if verdict == "failed":
-            failures = [c for c in ps.runtime.smoke_checks if c.status.value == "failed"]
-            ps.log_error("runtime", "; ".join(f"{c.check}: {c.message}" for c in failures))
-        logger.info("[GraphNode] Runtime verdict: %s%s", verdict,
-                    f" ({ps.runtime.skip_reason})" if verdict == "skipped" else "")
-        return diff_state(before, ps)
+        app_runner = runner
+        try:
+            ps = _state_from_dict(state)
+            before = ps.model_copy(deep=True)
+            if ps.status == ProjectStatus.FAILED:
+                ps.runtime = RuntimeResult(verdict=RuntimeVerdict.SKIPPED, skip_reason=RUN_ALREADY_FAILED)
+                logger.info("[GraphNode] Runtime verdict: skipped (%s)", RUN_ALREADY_FAILED)
+                return diff_state(before, ps)
+            if app_runner is None:
+                app_runner = default_app_runner()
+            ps.runtime = verify_runtime(ps, workspace, app_runner, mode=mode, startup_timeout=startup_timeout)
+            verdict = ps.runtime.verdict.value
+            if verdict == "failed":
+                failures = [c for c in ps.runtime.smoke_checks if c.status.value == "failed"]
+                ps.log_error("runtime", "; ".join(f"{c.check}: {c.message}" for c in failures))
+            logger.info("[GraphNode] Runtime verdict: %s%s", verdict,
+                        f" ({ps.runtime.skip_reason})" if verdict == "skipped" else "")
+            return diff_state(before, ps)
+        except Exception as exc:  # the node never fails the run
+            logger.exception("[GraphNode] Runtime verification node failed unexpectedly")
+            reason = f"{type(exc).__name__}: {exc}"
+            if app_runner is None:
+                result = RuntimeResult(verdict=RuntimeVerdict.SKIPPED,
+                                       skip_reason=f"no app runner could be built: {reason}")
+            else:
+                result = RuntimeResult(verdict=RuntimeVerdict.FAILED, skip_reason="", smoke_checks=[
+                    SmokeCheckResult(check="runtime", status=SmokeCheckStatus.FAILED,
+                                     message=f"Runtime verification failed: {reason}"),
+                ])
+            return {
+                "runtime": result.model_dump(mode="json"),
+                "errors": [{"agent": "runtime", "message": f"Runtime verification failed: {reason}",
+                            "ts": datetime.now(timezone.utc).isoformat()}],
+            }
 
     return runtime_node
 

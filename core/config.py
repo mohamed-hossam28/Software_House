@@ -2,7 +2,12 @@ from dataclasses import dataclass
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from pydantic import Field, AliasChoices, field_validator
 from typing import Literal, Optional
+import logging
 import os
+
+#: RUNTIME_VERIFICATION values that mean `off` / `docker` (compared lower-cased and stripped).
+_RUNTIME_OFF = frozenset({"off", "false", "0", "no", "none"})
+_RUNTIME_DOCKER = frozenset({"docker", "on", "true", "1", "yes", ""})
 
 #: Every agent that can be given its own LLM provider and model in `.env`
 #: (`<AGENT>_PROVIDER` / `<AGENT>_MODEL`).
@@ -115,7 +120,15 @@ class Settings(BaseSettings):
     @field_validator("runtime_verification", mode="before")
     @classmethod
     def _normalize_runtime_verification(cls, value):
-        return (value or "docker").strip().lower() if isinstance(value, str) or value is None else value
+        """Map aliases to `docker`/`off`; an unknown value warns and runs `docker`, never crashing the app."""
+        text = "" if value is None else str(value).strip().lower()
+        if text in _RUNTIME_OFF:
+            return "off"
+        if text in _RUNTIME_DOCKER:
+            return "docker"
+        logging.getLogger(__name__).warning(
+            "Unknown RUNTIME_VERIFICATION=%r; expected 'docker' or 'off'. Using 'docker'.", value)
+        return "docker"
 
     default_max_tokens: Optional[int] = Field(None, validation_alias=AliasChoices("DEFAULT_MAX_TOKENS", "default_max_tokens"))
     default_retries: Optional[int]    = Field(None, validation_alias=AliasChoices("DEFAULT_RETRIES", "default_retries"))

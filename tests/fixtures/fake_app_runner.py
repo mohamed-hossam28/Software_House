@@ -5,10 +5,18 @@ through Starlette's TestClient (an httpx client), so no Docker is needed.
 It imports `main.py` from the backend Layer root. An app that fails to import
 is "started" but answers nothing (every request is a connection error), and its
 traceback is in the log, as a crashed container's would be.
+
+While the app serves, the backend root is on sys.path and is the working
+directory, as in the app's container; sys.path, the working directory and
+os.environ are restored when it stops.
+
+Not thread-safe: it changes process-wide state (sys.path, sys.modules, the
+working directory, os.environ), so run one at a time.
 """
 from __future__ import annotations
 
 import importlib.util
+import os
 import sys
 import traceback
 from pathlib import Path
@@ -39,6 +47,7 @@ class FakeAppRunner:
         self._backend_root: Path | None = None
         self._client: httpx.Client | None = None
         self._log: list[str] = []
+        self._saved: tuple[str, dict[str, str]] | None = None  # cwd and os.environ before serving
 
     # ── AppRunner ────────────────────────────────────────────────────────────
 
@@ -75,7 +84,9 @@ class FakeAppRunner:
     def _serve(self) -> httpx.Client:
         root = str(self._backend_root)
         self._purge()
+        self._saved = (os.getcwd(), dict(os.environ))
         sys.path.insert(0, root)
+        os.chdir(root)
         try:
             spec = importlib.util.spec_from_file_location("_generated_main", self._backend_root / "main.py")
             module = importlib.util.module_from_spec(spec)
@@ -84,9 +95,6 @@ class FakeAppRunner:
         except BaseException:  # noqa: BLE001 — a crashed app, as a container log would show it
             self._log.append(traceback.format_exc())
             return httpx.Client(base_url=BASE_URL, transport=httpx.MockTransport(_refuse))
-        finally:
-            if root in sys.path:
-                sys.path.remove(root)
         self._log.append("Application startup complete.")
         return TestClient(app, base_url=BASE_URL, raise_server_exceptions=False)
 
@@ -95,12 +103,26 @@ class FakeAppRunner:
             self._client.close()
             self._client = None
         self._purge()
+        self._restore()
+
+    def _restore(self) -> None:
+        """Undo what serving changed: sys.path, the working directory and os.environ."""
+        if self._saved is None:
+            return
+        cwd, environ = self._saved
+        self._saved = None
+        root = str(self._backend_root)
+        if root in sys.path:
+            sys.path.remove(root)
+        os.chdir(cwd)
+        os.environ.clear()
+        os.environ.update(environ)
 
     def _purge(self) -> None:
         """Forget every module imported from the generated backend, so runs never share code."""
         if self._backend_root is None:
             return
-        root = str(self._backend_root.resolve())
+        root = self._backend_root.resolve()
         generated = []
         for name, module in list(sys.modules.items()):
             paths = [getattr(module, "__file__", None) or ""]
@@ -108,7 +130,7 @@ class FakeAppRunner:
                 paths += list(getattr(module, "__path__", None) or [])  # namespace packages have no __file__
             except Exception:  # a namespace path can fail to recalculate; its file decides
                 pass
-            if name == "_generated_main" or any(p and str(Path(p).resolve()).startswith(root) for p in paths):
+            if name == "_generated_main" or any(p and Path(p).resolve().is_relative_to(root) for p in paths):
                 generated.append(name)
         for name in generated:  # collected first: dropping a parent breaks its children's __path__
             sys.modules.pop(name, None)
