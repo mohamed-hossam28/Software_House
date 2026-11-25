@@ -32,6 +32,13 @@ BROKEN_SEED_REPAIR = {
 }
 
 
+def test_finalize_keeps_a_failed_run_failed(workspace):
+    state = ProjectState(project_id="e2e-failed", project_name="TodoApp", status="failed")
+    state.static_checks = StaticChecks(verdict=StaticVerdict.PASS)
+
+    assert make_finalize_node(workspace)(state.model_dump(mode="json")) == {"status": "failed"}
+
+
 def test_finalize_writes_summary_and_complete_findings_report(workspace, tmp_path):
     """The pipeline's finalize boundary persists verdict, findings, and repairs."""
     state = ProjectState(project_id="e2e", project_name="TodoApp")

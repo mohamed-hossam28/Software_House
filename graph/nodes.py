@@ -351,7 +351,8 @@ def make_finalize_node(workspace: Workspace) -> Callable[[dict], dict]:
     def finalize_node(state: dict) -> dict:
         logger.info("[GraphNode] Finalizing — writing run summary...")
         ps = _state_from_dict(state)
-        ps.status = final_status(ps.static_checks.verdict, runtime_verdict=ps.runtime.verdict)
+        if ps.status != ProjectStatus.FAILED:  # a stage that failed the run keeps that status
+            ps.status = final_status(ps.static_checks.verdict, runtime_verdict=ps.runtime.verdict)
 
         report_path = write_static_checks_report(ps, workspace)
         runtime_report_path = write_runtime_report(ps, workspace)
