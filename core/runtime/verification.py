@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 
 from core.runtime.runner import AppRunner, RunnerUnavailable
-from core.runtime.smoke_checks import health_check
+from core.runtime.smoke_checks import contract_routes_check, frontend_assets_check, health_check
 from core.state import (
     ProjectState,
     RuntimeResult,
@@ -19,7 +19,7 @@ from core.state import (
     SmokeCheckResult,
     SmokeCheckStatus,
 )
-from core.workspace import Workspace
+from core.workspace import FRONTEND_ROOT, Workspace
 
 logger = logging.getLogger(__name__)
 
@@ -63,9 +63,17 @@ def verify_runtime(
             health.log = _logs(runner)
         checks.append(health)
 
-        # Later steps plug in here, only once the app is up: the other Smoke
-        # checks (contract routes, assets, browser), then the Acceptance
-        # scenarios, then Failure triage and up to 3 repair rounds (restart).
+        if health.status == SmokeCheckStatus.PASSED:
+            checks += _with_logs(runner, [
+                contract_routes_check(runner.client(), state.architecture),
+                frontend_assets_check(runner.client()) if _has_frontend(workspace)
+                else SmokeCheckResult(check="frontend_assets", status=SmokeCheckStatus.SKIPPED,
+                                      message="the run wrote no frontend"),
+            ])
+
+        # Later steps plug in here, only once the app is up: the browser Smoke
+        # check, then the Acceptance scenarios, then Failure triage and up to 3
+        # repair rounds (restart).
         return _result(checks)
     except Exception as exc:
         logger.exception("[Runtime] Runtime verification failed partway")
@@ -85,6 +93,19 @@ def _result(checks: list[SmokeCheckResult]) -> RuntimeResult:
         skip_reason="",
         smoke_checks=checks,
     )
+
+
+def _with_logs(runner: AppRunner, checks: list[SmokeCheckResult]) -> list[SmokeCheckResult]:
+    """*checks*, each failing one given the app's recent log: its failure record is complete."""
+    for check in checks:
+        if check.status == SmokeCheckStatus.FAILED:
+            check.log = _logs(runner)
+    return checks
+
+
+def _has_frontend(workspace: Workspace) -> bool:
+    root = workspace.abs_path(FRONTEND_ROOT)
+    return root.is_dir() and any(p.is_file() for p in root.rglob("*"))
 
 
 def _failed(check: str, message: str, runner: AppRunner) -> SmokeCheckResult:

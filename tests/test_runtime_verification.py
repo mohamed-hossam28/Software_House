@@ -1,7 +1,7 @@
 """
 Runtime verification: the pipeline graph runs `integration → runtime → docs →
 finalize`, starting the generated app through an app runner and running the
-health Smoke check. Driven at the graph seam with scripted LLMs and the fake
+Smoke checks. Driven at the graph seam with scripted LLMs and the fake
 app runner, which serves the generated FastAPI app in-process.
 """
 import json
@@ -18,12 +18,15 @@ from tests.test_pipeline_graph import BACKEND_REPLIES, README, run_pipeline, scr
 
 MAIN = "output/backend/main.py"
 
-#: A backend entrypoint that serves the routes, GET /health included.
+#: A backend entrypoint that serves the routes, GET /health included, and the frontend at `/`.
 HEALTHY_MAIN = (
-    "from fastapi import FastAPI\n\n"
+    "from pathlib import Path\n\n"
+    "from fastapi import FastAPI\n"
+    "from fastapi.staticfiles import StaticFiles\n\n"
     "from app.api.routes.todo import router\n\n"
     "app = FastAPI()\n"
     "app.include_router(router)\n"
+    "app.mount('/', StaticFiles(directory=Path(__file__).resolve().parent.parent / 'frontend', html=True))\n"
 )
 
 #: An entrypoint that crashes on import, as the last run's did on a missing DATABASE_URL.
@@ -67,13 +70,15 @@ def test_a_healthy_app_passes_runtime_verification_and_the_run_completes(workspa
     assert visited[-4:] == ["integration", "runtime", "docs", "finalize"]
     assert final.static_checks.verdict == StaticVerdict.PASS
     assert final.runtime.verdict == RuntimeVerdict.PASSED
-    assert [(c.check, c.status.value) for c in final.runtime.smoke_checks] == [("health", "passed")]
+    assert [(c.check, c.status.value) for c in final.runtime.smoke_checks] == [
+        ("health", "passed"), ("contract_routes", "passed"), ("frontend_assets", "passed"),
+    ]
     assert final.status == ProjectStatus.COMPLETED
     assert (runner.starts, runner.stops) == (1, 1)
 
     report = read_json(tmp_path, "runtime_report.json")
     assert report["verdict"] == "passed"
-    assert report["smoke_checks"][0]["check"] == "health"
+    assert [c["check"] for c in report["smoke_checks"]] == ["health", "contract_routes", "frontend_assets"]
     summary = read_json(tmp_path, "run_summary.json")
     assert summary["status"] == "completed"
     assert summary["static_checks"]["verdict"] == "pass"
