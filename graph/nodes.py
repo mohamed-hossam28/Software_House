@@ -22,7 +22,7 @@ from agents.integration import IntegrationAgent
 from agents.docs import DocsAgent
 
 # Import core state and statuses
-from core.state import ProjectState, ProjectStatus, diff_state
+from core.state import ProjectState, ProjectStatus, diff_state, final_status
 from core.config import settings
 from core.workspace import Workspace
 from providers.llm.base import BaseLLMProvider
@@ -248,19 +248,23 @@ def make_docs_node(provider: BaseLLMProvider | str, workspace: Workspace) -> Cal
 
 def make_finalize_node(workspace: Workspace) -> Callable[[dict], dict]:
     """
-    Finalize node: persists the run summary and complete static-check findings
-    report next to the generated project in *workspace*. Never fails the run.
+    Finalize node: sets the final status (completed or completed_with_failures,
+    from the static and runtime verdicts), then persists the run summary and
+    complete static-check findings report next to the generated project in
+    *workspace*. Never fails the run.
     """
     from agents.utils import write_run_summary, write_static_checks_report
 
     def finalize_node(state: dict) -> dict:
         logger.info("[GraphNode] Finalizing — writing run summary...")
         ps = _state_from_dict(state)
+        # No Runtime verification yet: its half of the status is "skipped".
+        ps.status = final_status(ps.static_checks.verdict, runtime_verdict="skipped")
 
         report_path = write_static_checks_report(ps, workspace)
         path = write_run_summary(ps, static_report_path=report_path, workspace=workspace)
         logger.info("[GraphNode] Static findings report written: %s", report_path or "(skipped)")
         logger.info("[GraphNode] Run summary written: %s", path or "(skipped)")
-        return {}
+        return {"status": ps.status.value}
 
     return finalize_node

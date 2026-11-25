@@ -42,7 +42,7 @@ def static_checks_snapshot(state: Any) -> dict[str, Any]:
     ]
     error_count = sum(1 for finding in serialized if finding["severity"] == "error")
     warn_count = sum(1 for finding in serialized if finding["severity"] == "warn")
-    repaired_files = list(getattr(static_checks, "repaired_files", None) or [])
+    repaired_files = list(dict.fromkeys(getattr(static_checks, "repaired_files", None) or []))  # each file once
     return {
         "verdict": enum_str(getattr(static_checks, "verdict", "")),
         "findings_count": len(serialized),
