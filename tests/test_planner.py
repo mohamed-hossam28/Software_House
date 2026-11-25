@@ -3,6 +3,8 @@ The two-pass Planner: one skeleton LLM call (Pass 1), then deterministic task
 generation from the skeleton's import graph (Pass 2). The LLM is the scripted
 fake answering with the todo skeleton fixture.
 """
+import pytest
+
 from core.entity_contract import render_entity_contract
 from core.state import (
     ArchData,
@@ -20,6 +22,7 @@ from agents.planner import (
     _generate_tasks_from_skeleton,
     _has_cycle,
     _inject_scaffold_tasks,
+    _is_backend_test,
 )
 from agents.schemas.planner import SkeletonNodeSchema, SkeletonSchema
 from tests.fixtures.scripted_llm import TODO_SKELETON, scripted_planner
@@ -402,49 +405,120 @@ def test_a_readme_in_the_skeleton_is_dropped_from_the_plan():
 
 # ── Backend tests belong to the Test agent, not the plan ──────────────────────
 
-def _backend_test_files(state: ProjectState) -> list[str]:
-    return [
-        p for p in state.code_manifest.files
-        if p.startswith("output/backend/") and (
-            "/tests/" in p or p.rsplit("/", 1)[-1].startswith(("test_", "conftest"))
-            or p.endswith("_test.py")
-        )
-    ]
+DEFAULT_BACKEND_FILES = {
+    "output/backend/.env.example",
+    "output/backend/app/api/routes/todo.py",
+    "output/backend/app/models/todo.py",
+    "output/backend/app/schemas/todo.py",
+    "output/backend/app/services/todo.py",
+    "output/backend/db/session.py",
+    "output/backend/main.py",
+    "output/backend/requirements.txt",
+}
+
+
+def _backend_files(state: ProjectState) -> set[str]:
+    return {p for p in state.code_manifest.files if p.startswith("output/backend/")}
+
+
+def _skeleton_node(task_id: str, file: str, imports_from: dict | None = None) -> dict:
+    return {"id": task_id, "agent": "backend", "title": f"File {file}", "description": "x",
+            "file": file, "exports": ["thing"], "imports_from": imports_from or {}}
+
+
+@pytest.mark.parametrize("path", [
+    "output/backend/tests/test_todos.py",
+    "output/backend/Tests/helpers.py",
+    "output/backend/conftest.py",
+    "output/backend/services/todo_test.py",
+    "output/backend/src/routes/todo.test.js",
+    "output/backend/src/routes/todo.spec.ts",
+    "output/backend/src/__tests__/todo.js",
+    "output/backend/spec/todo_spec.rb",
+    "output/backend/handlers/todo_test.go",
+    "output/backend/src/main/java/TodoServiceTest.java",
+    "output/backend/src/main/java/TodoServiceTests.java",
+])
+def test_backend_test_files_in_any_framework_are_recognised(path):
+    assert _is_backend_test(path)
+
+
+@pytest.mark.parametrize("path", [
+    "output/backend/services/testimonial.py",
+    "output/backend/main.py",
+    "output/backend/contest.py",
+    "output/backend/latest.py",
+    "output/backend/src/routes/contest.js",
+    "output/backend/inspector/spectrum.py",
+    "output/backend/src/main/java/TestimonialService.java",
+    "output/frontend/tests/app.test.js",
+])
+def test_legitimate_files_are_not_taken_for_backend_tests(path):
+    assert not _is_backend_test(path)
 
 
 def test_skeleton_prompt_tells_the_planner_not_to_plan_tests():
     fake = scripted_planner()
     PlannerAgent(provider=fake).run(_make_state())
 
-    assert "Do NOT plan test files" in fake.requests[0].system_prompt
+    prompt = fake.requests[0].system_prompt
+    assert "Do NOT plan test files in any framework" in prompt
+    for example in ("*.test.*", "*.spec.*", "__tests__/", "*_test.go", "*Test.java"):
+        assert example in prompt
 
 
 def test_backend_test_files_in_the_skeleton_are_dropped_from_the_plan():
     skeleton = {"skeleton": TODO_SKELETON["skeleton"] + [
-        {"id": "be-010", "agent": "backend", "title": "Todo API tests",
-         "description": "pytest suite for the todo routes.", "file": "backend/tests/test_todos.py",
-         "exports": [], "imports_from": {"backend/main.py": ["app"]}},
-        {"id": "be-011", "agent": "backend", "title": "Test fixtures",
-         "description": "pytest fixtures.", "file": "backend/conftest.py",
-         "exports": ["client"], "imports_from": {}},
-        {"id": "be-012", "agent": "backend", "title": "Service tests",
-         "description": "Unit tests.", "file": "backend/services/todo_test.py",
-         "exports": [], "imports_from": {"backend/conftest.py": ["client"]}},
+        _skeleton_node("be-010", "backend/tests/test_todos.py", {"backend/main.py": ["app"]}),
+        _skeleton_node("be-011", "backend/conftest.py"),
+        _skeleton_node("be-012", "backend/services/todo_test.py", {"backend/conftest.py": ["thing"]}),
+        _skeleton_node("be-013", "backend/src/todo.test.js"),
+        _skeleton_node("be-014", "backend/src/__tests__/todo.js"),
+        _skeleton_node("be-015", "backend/handlers/todo_test.go"),
+        _skeleton_node("be-016", "backend/src/TodoServiceTest.java"),
     ]}
     state = _make_state()
     PlannerAgent(provider=scripted_planner(skeleton)).run(state)
 
-    assert _backend_test_files(state) == []
+    assert _backend_files(state) == DEFAULT_BACKEND_FILES
     ids = {t.id for t in state.tasks.tasks}
-    assert not ids & {"be-010", "be-011", "be-012"}
+    assert not ids & {f"be-0{n}" for n in range(10, 17)}
     assert all(d in ids for t in state.tasks.tasks for d in t.depends_on)
+
+
+def test_legitimate_files_with_test_like_names_survive_the_plan():
+    skeleton = {"skeleton": TODO_SKELETON["skeleton"] + [
+        _skeleton_node("be-020", "backend/services/testimonial.py"),
+        _skeleton_node("be-021", "backend/contest.py"),
+    ]}
+    state = _make_state()
+    PlannerAgent(provider=scripted_planner(skeleton)).run(state)
+
+    assert _backend_files(state) == DEFAULT_BACKEND_FILES | {
+        "output/backend/services/testimonial.py", "output/backend/contest.py",
+    }
+    assert {"be-020", "be-021"} <= {t.id for t in state.tasks.tasks}
+
+
+def test_a_kept_task_loses_its_dependency_on_a_dropped_test_task():
+    skeleton = {"skeleton": TODO_SKELETON["skeleton"] + [
+        _skeleton_node("be-030", "backend/tests/factories.py"),
+        _skeleton_node("be-031", "backend/services/seed.py",
+                       {"backend/tests/factories.py": ["thing"], "app/schemas/todo.py": ["TodoItemCreate"]}),
+    ]}
+    state = _make_state()
+    PlannerAgent(provider=scripted_planner(skeleton)).run(state)
+
+    seed = next(t for t in state.tasks.tasks if t.id == "be-031")
+    assert seed.depends_on == ["be-001"]
+    assert "be-030" not in {t.id for t in state.tasks.tasks}
 
 
 def test_planner_output_has_no_backend_test_files():
     state = _make_state()
     PlannerAgent(provider=scripted_planner()).run(state)
 
-    assert _backend_test_files(state) == []
+    assert _backend_files(state) == DEFAULT_BACKEND_FILES
 
 
 # ── Frontend serving convention ───────────────────────────────────────────────

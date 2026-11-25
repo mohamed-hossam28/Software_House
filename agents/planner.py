@@ -73,8 +73,9 @@ Layer roots (fixed — every path MUST start with one of them):
 - frontend/ — every frontend file, including package manifest and bundler config. The entrypoint
   is frontend/index.html.
 - Do NOT plan a README: it is written after integration from the final files.
-- Do NOT plan test files (no tests/ folder, test_*.py, *_test.py or conftest.py): the Test agent
-  owns the one test suite.
+- Do NOT plan test files in any framework, e.g. no tests/, test/, spec/ or __tests__/ folder, no
+  test_*.py, *_test.py, conftest.py, *.test.*, *.spec.*, *_test.go, *Test.java or *Tests.java:
+  the Test agent owns the one test suite.
 
 Frontend serving (fixed convention):
 - backend/main.py serves the frontend directory at `/` with StaticFiles(html=True)
@@ -285,15 +286,25 @@ def _is_readme(path: str) -> bool:
     return os.path.basename(path or "").lower().startswith("readme")
 
 
+_TEST_DIRS = frozenset({"tests", "test", "__tests__", "spec", "specs"})
+
+
 def _is_backend_test(path: str) -> bool:
-    """True for a backend test file — the Test agent owns the one test suite, never the plan."""
+    """True for a backend test file in any framework (pytest, Jest/Vitest/Mocha, RSpec, Go,
+    JUnit) — the Test agent owns the one test suite, never the plan."""
     if not (path or "").startswith(BACKEND_ROOT):
         return False
-    name = os.path.basename(path).lower()
-    in_tests_dir = any(part in ("tests", "test") for part in path[len(BACKEND_ROOT):].split("/")[:-1])
+    parts = path[len(BACKEND_ROOT):].split("/")
+    if any(part.lower() in _TEST_DIRS for part in parts[:-1]):
+        return True
+    name = parts[-1]
+    lower = name.lower()
+    stem = os.path.splitext(name)[0]
     return (
-        in_tests_dir or name.startswith("test_") or name.startswith("conftest")
-        or name.endswith("_test.py")
+        lower.startswith(("test_", "conftest"))
+        or lower.endswith(("_test.py", "_test.go", "_spec.rb"))
+        or ".test." in lower or ".spec." in lower
+        or (lower.endswith(".java") and stem.endswith(("Test", "Tests")))
     )
 
 
