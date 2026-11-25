@@ -12,3 +12,13 @@ from core.workspace import Workspace
 def workspace(tmp_path) -> Workspace:
     """A workspace rooted at a temporary directory — tests never write into the real output/."""
     return Workspace(tmp_path)
+
+
+@pytest.fixture(autouse=True)
+def _no_real_browser(monkeypatch):
+    """Tests never launch a real browser by default: Runtime verification's
+    default probe is a fake that loads a clean page. Tests that exercise the
+    browser check inject their own probe."""
+    from core.runtime import verification
+    from tests.fixtures.fake_browser_probe import FakeBrowserProbe
+    monkeypatch.setattr(verification, "default_browser_probe", FakeBrowserProbe)

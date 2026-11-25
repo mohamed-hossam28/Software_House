@@ -128,6 +128,12 @@ def test_coverage_reports_routes_with_error_cases_uncovered_items_and_dropped_sc
     def handler(request):
         if request.url.path == "/health":
             return httpx.Response(200, json={"status": "ok"})
+        if request.url.path == "/openapi.json":  # the contract routes Smoke check reads it
+            return httpx.Response(200, json={"paths": {
+                "/health": {"get": {}},
+                "/todos": {"post": {}},
+                "/todos/{todo_id}": {"get": {}, "delete": {}},
+            }})
         if request.url.path == "/todos/999":
             return httpx.Response(404, json={"detail": "not found"})
         return httpx.Response(201, json={"id": 1})

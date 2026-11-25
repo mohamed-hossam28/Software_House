@@ -51,6 +51,17 @@ def _is_local(link: str) -> bool:
     return True
 
 
+def local_links(html: str) -> list[str]:
+    """Every local href/src in *html*, in document order; [] for malformed markup."""
+    collector = _LinkCollector()
+    try:
+        collector.feed(html)
+        collector.close()
+    except Exception:
+        return []
+    return [link for _, link in collector.links if _is_local(link)]
+
+
 def _resolve(html_path: str, link: str) -> str:
     target = link.split("#", 1)[0].split("?", 1)[0]
     if target.startswith("/"):

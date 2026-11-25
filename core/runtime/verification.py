@@ -17,7 +17,9 @@ from core.runtime.browser import BrowserProbe, default_browser_probe
 from core.runtime.coverage import scenario_coverage
 from core.runtime.runner import AppRunner, RunnerUnavailable
 from core.runtime.scenario_runner import FAILURE_LOG_LINES, run_scenarios
-from core.runtime.smoke_checks import browser_check, health_check
+from core.runtime.smoke_checks import (
+    browser_check, contract_routes_check, frontend_assets_check, health_check,
+)
 from core.state import (
     ProjectState,
     RuntimeResult,
@@ -27,7 +29,7 @@ from core.state import (
     SmokeCheckResult,
     SmokeCheckStatus,
 )
-from core.workspace import Workspace
+from core.workspace import FRONTEND_ROOT, Workspace
 
 logger = logging.getLogger(__name__)
 
@@ -78,17 +80,22 @@ def verify_runtime(
             health.log = _logs(runner)
         checks.append(health)
 
-        # Later steps plug in here, only once the app is up: the other Smoke
-        # checks (contract routes, assets, browser) before the scenarios, then
-        # Failure triage and up to 3 repair rounds (restart) after them.
-
+        # The other Smoke checks run only once the app is up: contract routes,
+        # frontend assets, then the browser page load.
         if health.status == SmokeCheckStatus.PASSED:
+            checks += _with_logs(runner, [
+                contract_routes_check(runner.client(), state.architecture),
+                frontend_assets_check(runner.client()) if _has_frontend(workspace)
+                else SmokeCheckResult(check="frontend_assets", status=SmokeCheckStatus.SKIPPED,
+                                      message="the run wrote no frontend"),
+            ])
             browser = browser_check(browser_probe or default_browser_probe(), base_url)
             if browser.status == SmokeCheckStatus.FAILED:
                 browser.log = _logs(runner)
             checks.append(browser)
 
         # The Acceptance scenarios run only once the Smoke checks ran with none failed.
+        # Failure triage and up to 3 repair rounds (restart) plug in after them.
         if not any(check.status == SmokeCheckStatus.FAILED for check in checks):
             scenarios.extend(run_scenarios(
                 state.acceptance_scenarios, runner.client(),
@@ -122,6 +129,19 @@ def _verdict(state: ProjectState, checks: list[SmokeCheckResult], scenarios: lis
         dropped_scenarios=list(state.dropped_scenarios),
         coverage=coverage,
     )
+
+
+def _with_logs(runner: AppRunner, checks: list[SmokeCheckResult]) -> list[SmokeCheckResult]:
+    """*checks*, each failing one given the app's recent log: its failure record is complete."""
+    for check in checks:
+        if check.status == SmokeCheckStatus.FAILED:
+            check.log = _logs(runner)
+    return checks
+
+
+def _has_frontend(workspace: Workspace) -> bool:
+    root = workspace.abs_path(FRONTEND_ROOT)
+    return root.is_dir() and any(p.is_file() for p in root.rglob("*"))
 
 
 def _failed(check: str, message: str, runner: AppRunner) -> SmokeCheckResult:

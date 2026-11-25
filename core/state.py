@@ -861,12 +861,24 @@ class SmokeCheckStatus(str, Enum):
     SKIPPED = "skipped"
 
 
+class SmokeCheckFailure(BaseModel):
+    """What one failing Smoke check found wrong: a missing contract route or a failing asset.
+
+    Part of the failure record the runtime repair path consumes, with the check's log.
+    """
+    method: str = ""                                                # e.g. "GET"
+    path:   str = ""                                                # contract path, or the asset URL requested
+    status: Optional[int] = None                                    # the HTTP status seen; None when no request was made
+    reason: str = ""                                                # why it failed, in one line
+
+
 class SmokeCheckResult(BaseModel):
     """One Smoke check's result: a deterministic, LLM-free check against the running app."""
-    check:   str = ""                                               # e.g. "health"
-    status:  SmokeCheckStatus = SmokeCheckStatus.PASSED
-    message: str = ""                                               # what was seen, or why it was skipped
-    log:     str = ""                                               # the app's recent log, on failure
+    check:    str = ""                                              # e.g. "health"
+    status:   SmokeCheckStatus = SmokeCheckStatus.PASSED
+    message:  str = ""                                              # what was seen, or why it was skipped
+    log:      str = ""                                              # the app's recent log, on failure
+    failures: list[SmokeCheckFailure] = Field(default_factory=list) # each route or asset that failed
 
 
 class ScenarioStatus(str, Enum):

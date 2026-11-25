@@ -101,7 +101,9 @@ def test_a_page_with_errors_fails_runtime_verification_with_a_browser_failure_re
 
     assert probe.loaded == ["http://testserver/"]
     assert final.runtime.verdict == RuntimeVerdict.FAILED
-    assert [(c.check, c.status.value) for c in final.runtime.smoke_checks] == [("health", "passed"), ("browser", "failed")]
+    assert [(c.check, c.status.value) for c in final.runtime.smoke_checks if c.check in ("health", "browser")] == [
+        ("health", "passed"), ("browser", "failed"),
+    ]
     browser = final.runtime.smoke_checks[-1]
     assert "TypeError" in browser.message and "500 GET http://app/api/todos" in browser.message
     assert "Application startup complete." in browser.log
