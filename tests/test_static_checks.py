@@ -220,6 +220,18 @@ class TestThirdParty:
         assert f.check == "third_party"
         assert "requests" in f.message
 
+    def test_optional_import_guarded_by_import_error_is_not_required(self):
+        files, manifest = self._project(
+            "try:\n    from dotenv import load_dotenv\nexcept ImportError:\n    pass\n"
+        )
+        assert check_python(files, manifest) == []
+
+    def test_import_guarded_by_another_exception_is_still_required(self):
+        files, manifest = self._project(
+            "try:\n    import requests\nexcept ValueError:\n    pass\n"
+        )
+        assert [f.check for f in check_python(files, manifest)] == ["third_party"]
+
     def test_layer_prefixed_import_is_internal_not_third_party(self):
         files, manifest = self._project(
             "from backend.config import APP_NAME\n\nname = APP_NAME\n"
