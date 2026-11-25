@@ -19,11 +19,12 @@ import tempfile
 from typing import Callable, Optional
 
 from providers.llm.base import BaseLLMProvider, LLMResponse
+from providers.llm.cli_runner import CLIProviderError, run_cli
 
 DEFAULT_TIMEOUT = 900.0
 
 
-class ClaudeCodeError(RuntimeError):
+class ClaudeCodeError(CLIProviderError):
     pass
 
 
@@ -69,18 +70,13 @@ class ClaudeCodeProvider(BaseLLMProvider):
             with open(prompt_file, "w", encoding="utf-8") as f:
                 f.write(system_prompt or "You are a helpful assistant.")
 
-            try:
-                proc = subprocess.run(
-                    self.build_command(model, prompt_file),
-                    input=user_message,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    cwd=workdir,
-                    timeout=self.timeout,
-                )
-            except subprocess.TimeoutExpired as e:
-                raise ClaudeCodeError(f"claude -p timed out after {self.timeout}s") from e
+            proc = run_cli(
+                self.build_command(model, prompt_file),
+                stdin=user_message,
+                timeout=self.timeout,
+                name="claude -p",
+                cwd=workdir,
+            )
 
         payload = self.parse_output(proc)
         text = payload.get("result") or ""

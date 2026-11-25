@@ -20,7 +20,7 @@ class TestFactoryRegistry:
         assert set(LLMFactory.available()) == {
             "anthropic", "gemini",
             "open_router", "orca_router", "token_router", "nara", "apinex",
-            "agent_router", "claude_code",
+            "agent_router", "claude_code", "opencode",
         }
 
     def test_unknown_name_raises(self):
@@ -107,7 +107,7 @@ class TestClaudeCodeProvider:
                 calls["system_prompt"] = f.read()
             return subprocess.CompletedProcess(cmd, returncode, stdout, stderr)
 
-        monkeypatch.setattr("providers.llm.claude_code.subprocess.run", run)
+        monkeypatch.setattr("providers.llm.cli_runner.subprocess.run", run)
         monkeypatch.setenv("CLAUDE_CODE_BIN", "claude")
         return calls
 
@@ -138,3 +138,66 @@ class TestClaudeCodeProvider:
         self._fake_run(monkeypatch, "", 1, "not logged in")
         with pytest.raises(ClaudeCodeError, match="not logged in"):
             LLMFactory.get("claude_code").complete("s", "u", model="sonnet")
+
+
+class TestOpenCodeProvider:
+    EVENTS = "\n".join([
+        '{"type":"step_start","part":{"type":"step-start"}}',
+        '{"type":"text","part":{"type":"text","text":"{\\"ok\\": "}}',
+        '{"type":"text","part":{"type":"text","text":"true}"}}',
+        '{"type":"step_finish","part":{"tokens":{"input":10,"output":3,"reasoning":2,"cache":{"read":5,"write":0}}}}',
+    ])
+
+    def _fake_run(self, monkeypatch, stdout, returncode=0, stderr=""):
+        import subprocess
+        calls = {}
+
+        def run(cmd, **kwargs):
+            calls["cmd"], calls["kwargs"] = cmd, kwargs
+            return subprocess.CompletedProcess(cmd, returncode, stdout, stderr)
+
+        monkeypatch.setattr("providers.llm.cli_runner.subprocess.run", run)
+        return calls
+
+    def test_wsl_command_and_reply(self, monkeypatch):
+        monkeypatch.setenv("OPENCODE_WSL_DISTRO", "Ubuntu")
+        monkeypatch.delenv("OPENCODE_BIN", raising=False)
+        calls = self._fake_run(monkeypatch, self.EVENTS)
+        resp = LLMFactory.get("opencode").complete("be terse", "say ok", model="opencode/deepseek-v4.1-flash-free")
+
+        assert resp.text == '{"ok": true}'
+        assert (resp.input_tokens, resp.output_tokens) == (15, 5)
+        cmd = calls["cmd"]
+        assert cmd[:3] == ["wsl.exe", "-d", "Ubuntu"]
+        assert "~/.opencode/bin/opencode" in cmd
+        assert cmd[cmd.index("-m") + 1] == "opencode/deepseek-v4.1-flash-free"
+        assert "--auto" not in cmd
+        stdin = calls["kwargs"]["input"]
+        assert stdin.startswith("<system>\nbe terse") and stdin.endswith("say ok")
+
+    def test_native_runs_in_temp_dir(self, monkeypatch):
+        monkeypatch.setenv("OPENCODE_WSL_DISTRO", "")
+        monkeypatch.setenv("OPENCODE_BIN", "/usr/bin/opencode")
+        calls = self._fake_run(monkeypatch, self.EVENTS)
+        LLMFactory.get("opencode").complete("s", "u", model="m/x")
+        assert calls["cmd"][0] == "/usr/bin/opencode"
+        assert "opencode_llm_" in calls["kwargs"]["cwd"]
+
+    def test_error_event_raises(self, monkeypatch):
+        from providers.llm.opencode import OpenCodeError
+        monkeypatch.setenv("OPENCODE_WSL_DISTRO", "Ubuntu")
+        self._fake_run(monkeypatch, '{"type":"error","error":{"message":"rate limited"}}', 1)
+        with pytest.raises(OpenCodeError, match="rate limited"):
+            LLMFactory.get("opencode").complete("s", "u", model="m/x")
+
+    def test_no_text_raises(self, monkeypatch):
+        from providers.llm.opencode import OpenCodeError
+        monkeypatch.setenv("OPENCODE_WSL_DISTRO", "Ubuntu")
+        self._fake_run(monkeypatch, "", 1, "not logged in")
+        with pytest.raises(OpenCodeError, match="not logged in"):
+            LLMFactory.get("opencode").complete("s", "u", model="m/x")
+
+    def test_default_model_setting(self, monkeypatch):
+        monkeypatch.setattr(settings, "default_provider", "opencode", raising=False)
+        monkeypatch.setattr(settings, "default_model", None, raising=False)
+        assert settings.model_name == "opencode/deepseek-v4.1-flash-free"

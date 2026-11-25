@@ -9,6 +9,7 @@ _SDK_PROVIDERS: dict[str, str] = {
     "anthropic": "providers.llm.anthropic.AnthropicProvider",
     "gemini":    "providers.llm.gemini.GeminiProvider",
     "claude_code": "providers.llm.claude_code.ClaudeCodeProvider",
+    "opencode":    "providers.llm.opencode.OpenCodeProvider",
 }
 
 

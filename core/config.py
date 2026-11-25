@@ -85,6 +85,8 @@ class Settings(BaseSettings):
             return "claude-sonnet-4-6"
         elif provider == "claude_code":
             return "sonnet"
+        elif provider == "opencode":
+            return "opencode/deepseek-v4.1-flash-free"
         elif provider in ("open_router", "openrouter"):
             return "openai/gpt-oss-120b:free"
         elif provider == "orca_router":
