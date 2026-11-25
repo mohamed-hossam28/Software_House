@@ -274,8 +274,8 @@ def _check_third_party(
 ) -> list[StaticFinding]:
     """Error on third-party top-level imports missing from requirements.txt. None = skip.
 
-    Optional imports — inside a `try` whose handler catches ImportError — need
-    no declaration: the module runs without them.
+    Guarded imports of the pipeline's own optional helpers (_OPTIONAL_HELPERS),
+    inside a `try` whose handler catches ImportError, need no declaration.
     """
     if declared is None:
         return []
@@ -315,15 +315,33 @@ def _check_third_party(
 _IMPORT_ERRORS = {"ImportError", "ModuleNotFoundError"}
 
 
+#: Optional helpers the pipeline itself synthesizes guarded imports of (the
+#: connection module's `.env` loader). Only these may skip requirements.txt.
+_OPTIONAL_HELPERS = {"dotenv"}
+
+
 def _optional_imports(tree: ast.Module) -> set[ast.AST]:
-    """Import nodes in the body of a `try` with an ImportError / ModuleNotFoundError handler."""
+    """Allow-listed helper imports in the body of a `try` with an ImportError handler.
+
+    Restricted to _OPTIONAL_HELPERS: a guarded import of any other package may
+    still be used unguarded later, so it must be declared like any other.
+    """
     optional: set[ast.AST] = set()
     for node in ast.walk(tree):
         if not isinstance(node, ast.Try) or not any(_catches_import_error(h) for h in node.handlers):
             continue
         for stmt in node.body:
-            optional.update(n for n in ast.walk(stmt) if isinstance(n, (ast.Import, ast.ImportFrom)))
+            optional.update(
+                n for n in ast.walk(stmt)
+                if isinstance(n, (ast.Import, ast.ImportFrom)) and _import_roots(n) <= _OPTIONAL_HELPERS
+            )
     return optional
+
+
+def _import_roots(node: ast.Import | ast.ImportFrom) -> set[str]:
+    if isinstance(node, ast.Import):
+        return {alias.name.split(".")[0] for alias in node.names}
+    return {(node.module or "").split(".")[0]}
 
 
 def _catches_import_error(handler: ast.ExceptHandler) -> bool:

@@ -226,6 +226,13 @@ class TestThirdParty:
         )
         assert check_python(files, manifest) == []
 
+    def test_guarded_import_of_an_unlisted_package_used_normally_is_still_required(self):
+        files, manifest = self._project(
+            "try:\n    import requests\nexcept ImportError:\n    pass\n\n"
+            "r = requests.get('http://x')\n"
+        )
+        assert [f.check for f in check_python(files, manifest)] == ["third_party"]
+
     def test_import_guarded_by_another_exception_is_still_required(self):
         files, manifest = self._project(
             "try:\n    import requests\nexcept ValueError:\n    pass\n"

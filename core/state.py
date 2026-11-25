@@ -402,7 +402,7 @@ except ImportError:  # python-dotenv is optional
 else:
     load_dotenv(Path(__file__).resolve().parents[{up}] / ".env")
 
-DATABASE_URL = os.environ.get("{contract.db_url_env_var}", "{contract.default_url}")'''
+DATABASE_URL = os.environ.get("{contract.db_url_env_var}", "{contract.default_url}")  # placeholder default for local dev; set {contract.db_url_env_var} in production'''
 
 
 def _build_motor_connection_module(contract: PersistenceContract) -> str:
@@ -511,7 +511,9 @@ def render_persistence_contract(contract: PersistenceContract) -> str:
         "## Persistence Contract (fixed — every agent uses exactly these values)\n"
         f"- ORM: {contract.orm}\n"
         f"- Migrations tool: {migrations}\n"
-        f"- DB URL env var: {contract.db_url_env_var} (read from the environment only — never hardcode)\n"
+        f"- DB URL env var: {contract.db_url_env_var} (the connection module auto-loads the backend's `.env` "
+        f"and falls back to the contract's default URL when it is unset; all other code gets the engine/session "
+        f"from the connection module and must never read {contract.db_url_env_var} itself or hardcode any other URL)\n"
         f"- Connection module: {contract.connection_module} (relative to the backend root; "
         f"synthesized, do not write it) — import with `{connection_import_line(contract)}`\n"
         f"- Init command (run once before serving): {contract.init_command}"
