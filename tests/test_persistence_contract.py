@@ -158,6 +158,17 @@ def test_contract_default_url_is_the_env_example_url(database_tech):
 
 # ── Connection module: .env loading and the URL fallback (ticket #50) ─────────
 
+@pytest.mark.parametrize("database_tech", list(DB_ORM_MAP))
+def test_connection_module_marks_the_default_url_as_a_local_dev_placeholder(database_tech):
+    from core.state import build_connection_module
+
+    contract = build_persistence_contract(database_tech)
+    source = build_connection_module(contract, model_modules=["models.todo"])
+
+    fallback = next(line for line in source.splitlines() if contract.default_url in line)
+    assert "# placeholder default for local dev; set DATABASE_URL in production" in fallback
+
+
 #: Prints the URL the connection module resolved, from the backend root.
 _PRINT_URL = "import db.session as s; print(s.DATABASE_URL)"
 
@@ -194,6 +205,7 @@ def test_connection_module_falls_back_to_the_contracts_default_url(tmp_path):
 
 
 def test_connection_module_loads_database_url_from_the_backend_env_file(tmp_path):
+    pytest.importorskip("dotenv")
     _backend_root(tmp_path, "SQLite 3")
     (tmp_path / ".env").write_text("DATABASE_URL=sqlite:///./from-dotenv.db\n", encoding="utf-8")
     elsewhere = tmp_path / "elsewhere"
@@ -309,6 +321,17 @@ def test_rendered_contract_carries_every_value_downstream_agents_must_agree_on()
                   "from db.session import engine, SessionLocal, get_db", "python -m db.session"):
         assert value in rendered
     assert "alembic" not in rendered.lower()
+
+
+def test_rendered_contract_describes_the_env_file_and_default_url_fallback():
+    from core.state import render_persistence_contract
+
+    rendered = render_persistence_contract(build_persistence_contract("PostgreSQL 16"))
+
+    assert "read from the environment only" not in rendered
+    assert ".env" in rendered
+    assert "default URL" in rendered
+    assert "never read DATABASE_URL" in rendered
 
 
 def _planner_prompt(tier: str, database_tech: str) -> str:
