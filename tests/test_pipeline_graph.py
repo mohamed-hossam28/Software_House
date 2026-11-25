@@ -49,11 +49,15 @@ README = "output/README.md"
 #: The docs node's reply: the README, written after integration.
 README_REPLY = {**STUB_REPLIES["backend"], "code": "# TodoGraph\n\nRun: uvicorn main:app\n"}
 
+#: The GET /health route the pipeline always adds to the API contract.
+HEALTH_ROUTE = "\n\n@router.get(\"/health\")\ndef health():\n    return {\"status\": \"ok\"}\n"
+
 #: Backend replies that pass the Integration checks, so Integration needs no repair call.
 BACKEND_REPLIES = {
     ROUTES: {**STUB_REPLIES["backend"], "code": (
         "from fastapi import APIRouter\n\nrouter = APIRouter()\n\n\n"
         "@router.get(\"/api/todos\")\ndef list_todos():\n    return {\"items\": []}\n"
+        + HEALTH_ROUTE
     )},
     REQUIREMENTS_TXT: {**STUB_REPLIES["backend"], "code": "fastapi\nsqlalchemy\nuvicorn\n"},
 }
@@ -139,10 +143,12 @@ def test_graph_runs_end_to_end_on_scripted_fakes_inside_the_temporary_workspace(
 BROKEN_ROUTES = (
     "from fastapi import APIRouter\n\nrouter = APIRouter()\n\n\n"
     "@router.get(\"/todos\")\ndef list_todos():\n    return {\"items\": []}\n"
+    + HEALTH_ROUTE
 )
 REPAIRED_ROUTES = (
     "from fastapi import APIRouter\n\nrouter = APIRouter()\n\n\n"
     "@router.get(\"/api/todos\")\ndef list_todos():\n    return {\"status\": \"repaired\", \"items\": []}"
+    + HEALTH_ROUTE
 )
 
 

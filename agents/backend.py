@@ -40,6 +40,9 @@ Your job is to generate the complete source code for a backend file and its mani
 6. Follow the API contracts exactly (HTTP methods, paths, request/response models).
 7. Write clean, idiomatic code utilizing features of {backend_tech}.
 8. Include robust error handling and return appropriate error responses / HTTP status codes for {backend_tech}.
+9. Honour each route's contract "success_status" and "errors": return exactly that success status
+   on success, and exactly the listed error status when its condition holds (e.g. 404 when the
+   record does not exist, never 500).
 Return JSON: {{"code":"<full source>","classes":[{{"name":"<class name>","arguments":[{{"name":"<param>","type":"<type>","default":""}}],"docstring":"<desc>"}}],"functions":[{{"name":"<func name>","arguments":[{{"name":"<param>","type":"<type>","default":""}}],"return_type":"<type>","docstring":"<desc>"}}]}}
 
 {persistence}
@@ -67,9 +70,16 @@ def _api_contracts(ctx: FileContext) -> str:
             f"- {lock} {c.method} {c.path}\n"
             f"  Description: {c.description}\n"
             f"  Request Body: {c.request_body}\n"
-            f"  Response Body: {c.response_body}"
+            f"  Response Body: {c.response_body}\n"
+            f"  Success status: {c.success_status}\n"
+            f"  Errors: {_error_cases(c)}"
         )
     return "\n".join(lines)
+
+
+def _error_cases(contract: Any) -> str:
+    cases = getattr(contract, "errors", None) or []
+    return "; ".join(f"{e.status} when {e.condition}" for e in cases) or "(none)"
 
 
 def _layer_rules(ctx: FileContext) -> str:
