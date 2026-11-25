@@ -928,6 +928,27 @@ class ScenarioResult(BaseModel):
     failure:     Optional[ScenarioFailure] = None                   # set when status is failed
 
 
+class TriageVerdict(str, Enum):
+    """Failure triage's answer: the code is wrong (repair it) or the scenario is (fix it)."""
+    CODE     = "code"
+    SCENARIO = "scenario"
+
+
+class TriageRecord(BaseModel):
+    """One runtime failure's Failure triage, and what repair did with it.
+
+    `failure` is "scenario" or "smoke"; `name` is the scenario's or the Smoke
+    check's name. A `scenario` verdict is recorded with no repair target.
+    """
+    round:    int = 1                                               # 1-based runtime repair round
+    failure:  str = ""                                              # "scenario" | "smoke"
+    name:     str = ""                                              # scenario name, or Smoke check name
+    verdict:  TriageVerdict = TriageVerdict.CODE
+    reason:   str = ""
+    file:     str = ""                                              # the file triage named, if any
+    targets:  list[str] = Field(default_factory=list)              # files the failure was routed to for repair
+
+
 class RuntimeResult(BaseModel):
     """Accumulated result of Runtime verification.
 
@@ -938,7 +959,9 @@ class RuntimeResult(BaseModel):
     skip_reason:       str = "Runtime verification did not run"
     smoke_checks:      list[SmokeCheckResult] = Field(default_factory=list)
     scenario_results:  list[ScenarioResult] = Field(default_factory=list)   # Acceptance scenarios, in run order
-    repaired_files:    list[str] = Field(default_factory=list)              # runtime repairs (later)
+    repaired_files:    list[str] = Field(default_factory=list)              # rewritten by runtime repair, each once
+    repair_rounds:     int = 0                                              # runtime repair rounds performed (max 3)
+    triage:            list[TriageRecord] = Field(default_factory=list)     # every failure's triage, in round order
     dropped_scenarios: list[DroppedScenario] = Field(default_factory=list)  # dropped by the Test agent or after 2 fixes
     coverage:          dict[str, Any] = Field(default_factory=dict)         # by requirement and route (core/runtime/coverage.py)
 

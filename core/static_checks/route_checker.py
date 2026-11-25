@@ -105,6 +105,12 @@ def _route_file_target(manifest: Any) -> str:
     return purpose_hit or path_hit or entry_hit or ""
 
 
+def route_file_target(manifest: Any) -> str:
+    """The backend file planned to own the routes (see _route_file_target); "" when none.
+    Runtime repair's last resort for a route failure no handler file serves."""
+    return _route_file_target(manifest)
+
+
 def _implemented(method: str, shape: PathShape, routes: HTTPIndex) -> bool:
     """True when a route implements *method* on *shape*.
 

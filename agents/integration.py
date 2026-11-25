@@ -219,8 +219,11 @@ MAX_REPAIR_ROUNDS = 2
 #: Maximum regeneration attempts per missing planned file, each counted as a round.
 MAX_REGENERATE_ATTEMPTS = 2
 
+#: The finding check a Runtime verification failure is repaired under.
+RUNTIME_CHECK = "runtime"
+
 #: Checks whose repair prompt gets the API contract excerpt (HTTP surface issues).
-_HTTP_CHECKS = {"js_urls", "backend_routes"}
+_HTTP_CHECKS = {"js_urls", "backend_routes", RUNTIME_CHECK}
 _SCHEMA_CHECKS = {"sql_tables", "sql_columns"}
 
 #: Workarounds the repair step must never use to clear a finding.
@@ -596,6 +599,35 @@ class IntegrationAgent(BaseAgent):
         record(_still_reported(declared, file_rechecked))
         return RepairRound(_undismissed(file_rechecked, dismissed, rewritten), True)
 
+    # ── Runtime repair ─────────────────────────────────────────────────
+
+    def repair_runtime_failure(self, ps: ProjectState, filepath: str, problem: str) -> bool:
+        """Repair *filepath* for a Runtime verification failure through the repair-by-owner path.
+
+        *problem* (the failure records and triage's reasons) becomes one `runtime`
+        error finding on the file. The repair loop rewrites the file, re-runs the
+        static checks and repairs the static errors the rewrite left, within the
+        file's MAX_REPAIR_ROUNDS. True when the file's code was rewritten. Never raises.
+        """
+        files = ps.generated_code.all_files()
+        if filepath not in files:
+            path = self.workspace.abs_path(filepath)
+            if path.is_file():
+                files[filepath] = path.read_text(encoding="utf-8", errors="replace")
+        finding = StaticFinding(
+            file=filepath, check=RUNTIME_CHECK, severity=FindingSeverity.ERROR, message=problem,
+        )
+        try:
+            outcome = self._repair_loop(ps, files, [finding])
+        except Exception as exc:
+            logger.error("[IntegrationAgent] runtime repair of %s failed: %s", filepath, exc)
+            return False
+        for survivor in outcome.survivors.get(filepath, []):
+            if survivor.check != RUNTIME_CHECK:
+                logger.warning("[IntegrationAgent] %s still fails %s after runtime repair: %s",
+                               filepath, survivor.check, survivor.message)
+        return filepath in outcome.rewritten
+
     # ── Repair prompt ──────────────────────────────────────────────────
 
     def _build_repair_prompt(
@@ -607,8 +639,13 @@ class IntegrationAgent(BaseAgent):
         architecture: Any,
     ) -> str:
         """Repair prompt: task, findings with line numbers, file content, contract excerpt."""
+        if any(f.check == RUNTIME_CHECK for f in file_errors):
+            intro = (f"The file `{filepath}` is where Runtime verification traced a failure of the "
+                     "running app (failure record and triage's reason below).")
+        else:
+            intro = f"The file `{filepath}` failed the Integration Agent's static checks."
         lines = [
-            f"The file `{filepath}` failed the Integration Agent's static checks.",
+            intro,
             "Fix every real finding below at its cause and return the FULL corrected file content.",
             f"Reply with a single JSON object: {_REPAIR_REPLY_FORMAT}.",
             "Change only what the findings require; keep everything else identical.",

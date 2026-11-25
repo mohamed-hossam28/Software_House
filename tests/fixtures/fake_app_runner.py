@@ -87,6 +87,10 @@ class FakeAppRunner:
         self._saved = (os.getcwd(), dict(os.environ))
         sys.path.insert(0, root)
         os.chdir(root)
+        # No bytecode cache: a repair can rewrite a file within the same second at
+        # the same size, and a stale .pyc would then serve the old code.
+        dont_write = sys.dont_write_bytecode
+        sys.dont_write_bytecode = True
         try:
             spec = importlib.util.spec_from_file_location("_generated_main", self._backend_root / "main.py")
             module = importlib.util.module_from_spec(spec)
@@ -95,6 +99,8 @@ class FakeAppRunner:
         except BaseException:  # noqa: BLE001 — a crashed app, as a container log would show it
             self._log.append(traceback.format_exc())
             return httpx.Client(base_url=BASE_URL, transport=httpx.MockTransport(_refuse))
+        finally:
+            sys.dont_write_bytecode = dont_write
         self._log.append("Application startup complete.")
         return TestClient(app, base_url=BASE_URL, raise_server_exceptions=False)
 

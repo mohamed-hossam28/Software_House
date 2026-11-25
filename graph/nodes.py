@@ -35,6 +35,7 @@ from providers.llm.base import BaseLLMProvider
 if TYPE_CHECKING:
     from core.runtime import AppRunner
     from core.runtime.browser import BrowserProbe
+    from agents.triage import RuntimeRepairer
 
 logger = logging.getLogger(__name__)
 
@@ -318,13 +319,22 @@ def make_runtime_node(
     mode: str | None = None,
     startup_timeout: float | None = None,
     browser_probe: "BrowserProbe | None" = None,
+    triage_provider: BaseLLMProvider | str | None = None,
+    triage_model: str | None = None,
+    repair_provider: BaseLLMProvider | str | None = None,
+    repair_model: str | None = None,
 ) -> Callable[[dict], dict]:
     """
     Runtime verification node: starts the generated app through *runner*
     (default: the production app runner for RUNTIME_VERIFICATION), runs the
-    Smoke checks against it (the browser one through *browser_probe*; default:
-    headless Chromium on the host) and records the runtime result in state.runtime.
-    The runner is always stopped. Never fails the run.
+    Smoke checks and Acceptance scenarios against it (the browser check through
+    *browser_probe*; default: headless Chromium on the host) and records the
+    runtime result in state.runtime.
+
+    With a *repair_provider* (the Integration agent's), each failure goes to
+    Failure triage on *triage_provider* (none: every failure counts as `code`)
+    and the `code` ones to Integration's repair-by-owner path, for up to 3
+    rounds. The runner is always stopped. Never fails the run.
     """
     import core.runtime
     from core.runtime import verify_runtime
@@ -334,6 +344,33 @@ def make_runtime_node(
 
     mode = mode or settings.runtime_verification
     startup_timeout = settings.runtime_startup_timeout if startup_timeout is None else startup_timeout
+
+    def repairer() -> "RuntimeRepairer | None":
+        """The runtime repairer, or None (no repair) when there is no repair provider
+        or it cannot be built: verification still runs and reports."""
+        if repair_provider is None or mode == "off":
+            return None
+        try:
+            return _build_repairer()
+        except Exception as exc:
+            logger.warning("[GraphNode] Runtime repair is unavailable: %s", exc)
+            return None
+
+    def _build_repairer() -> "RuntimeRepairer":
+        from agents.triage import RuntimeRepairer, TriageAgent
+        retries, backoff = settings.default_retries, settings.default_backoff
+        integration = IntegrationAgent(
+            provider=repair_provider, model=_model_for("integration", repair_provider, repair_model),
+            retries=retries, backoff=backoff if backoff is not None else 2.0, workspace=workspace,
+        )
+        triage = None
+        if triage_provider is not None:
+            triage = TriageAgent(
+                provider=triage_provider, model=_model_for("triage", triage_provider, triage_model),
+                retries=retries, backoff=backoff if backoff is not None else 2.0,
+                temperature=0.0, workspace=workspace,
+            )
+        return RuntimeRepairer(integration, triage)
 
     def runtime_node(state: dict) -> dict:
         logger.info("[GraphNode] Running Runtime verification (mode=%s)...", mode)
@@ -349,7 +386,7 @@ def make_runtime_node(
                 app_runner = default_app_runner()
             ps.runtime = verify_runtime(
                 ps, workspace, app_runner, mode=mode, startup_timeout=startup_timeout,
-                browser_probe=browser_probe,
+                browser_probe=browser_probe, repairer=repairer(),
             )
             verdict = ps.runtime.verdict.value
             if verdict == "failed":

@@ -104,6 +104,8 @@ def runtime_snapshot(state: Any) -> dict[str, Any]:
         "scenarios_failed": sum(1 for r in scenario_results if r.get("status") == "failed"),
         "scenario_results": scenario_results,
         "repaired_files": list(dict.fromkeys(getattr(runtime, "repaired_files", None) or [])),  # each file once
+        "repair_rounds": getattr(runtime, "repair_rounds", 0) or 0,
+        "triage": [dump(t) for t in (getattr(runtime, "triage", None) or [])],
         "dropped_scenarios": [dump(d) for d in (getattr(runtime, "dropped_scenarios", None) or [])],
         "coverage": dict(getattr(runtime, "coverage", None) or {}),
     }
