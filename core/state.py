@@ -778,12 +778,19 @@ class StaticVerdict(str, Enum):
     FAILED   = "failed"
 
 
+class DismissedFinding(BaseModel):
+    """A finding the repair step declared a false positive, with its reason, instead of repairing it."""
+    finding: StaticFinding
+    reason:  str = ""
+
+
 class StaticChecks(BaseModel):
     """Accumulated result of the Integration Agent's static-check + repair cycle."""
     verdict:        StaticVerdict = StaticVerdict.NOT_RUN
     findings:       list[StaticFinding] = Field(default_factory=list)
     rounds:         int = 0                                          # repair rounds performed
     repaired_files: list[str] = Field(default_factory=list)
+    dismissed:      list[DismissedFinding] = Field(default_factory=list)  # false positives, not repaired
  
  
 class PerformanceMetrics(BaseModel):

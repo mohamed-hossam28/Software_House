@@ -18,6 +18,10 @@ _Avoid_: README agent, documentation generator
 The safe-write guard's refusal to write a file whose content looks corrupted, recorded with its reason until the file is written. A retry of that file carries the reason so it avoids the same mistake.
 _Avoid_: rejected write, write failure, corrupt write
 
+**Dismissed finding**:
+A static-check error finding that Integration's repair step declared a false positive, with a reason, instead of changing the code. It is reported with its reason, never counted as repaired, and no longer fails the verdict.
+_Avoid_: ignored finding, suppressed finding, waived error
+
 ### Workspace
 
 **Layer root**:

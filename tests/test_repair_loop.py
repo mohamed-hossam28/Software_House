@@ -676,3 +676,126 @@ class TestMissingFileRecovery:
         assert "no coding profile" in messages[0]
         assert "attempt" not in messages[0]
         assert diff["static_checks"]["rounds"] == 0
+
+
+def false_positive_reply(filepath: str, reasons: dict[int, str], code: str | None = None) -> str:
+    """Repair reply declaring numbered findings false positives, optionally with code."""
+    reply: dict = {
+        "filepath": filepath,
+        "false_positives": [{"finding": n, "reason": r} for n, r in reasons.items()],
+    }
+    if code is not None:
+        reply["code"] = code
+    return json.dumps(reply)
+
+
+class TestFalsePositiveRepairReply:
+    """A repair reply may dismiss a finding as a false positive instead of changing the code."""
+
+    REASON = "TodoItem is re-exported at runtime; the checker cannot see it"
+
+    def test_false_positive_leaves_the_file_unchanged_and_is_recorded_as_dismissed(self, workspace):
+        ps = make_import_state()
+        path, original = BAD_IMPORT
+        provider = FakeRepairProvider([false_positive_reply(path, {1: self.REASON})])
+
+        diff = IntegrationAgent(provider=provider, retries=1, workspace=workspace).run(ps)
+
+        checks = diff["static_checks"]
+        assert provider.calls == 1
+        assert ps.generated_code.backend[path] == original, "a dismissed finding changes no code"
+        assert not os.path.exists(workspace.abs_path(path)), "nothing is written"
+        assert checks["repaired_files"] == [], "a dismissal is not a repair"
+        assert checks["verdict"] == StaticVerdict.PASS.value
+        assert not any(f["severity"] == "error" for f in checks["findings"])
+        assert "errors" not in diff
+        assert len(checks["dismissed"]) == 1
+        dismissed = checks["dismissed"][0]
+        assert dismissed["reason"] == self.REASON
+        assert dismissed["finding"]["file"] == path
+        assert dismissed["finding"]["check"] == "python_imports"
+        assert "TodoItem" in dismissed["finding"]["message"]
+
+    def test_whole_reply_false_positive_dismisses_every_finding(self, workspace):
+        ps = make_import_state()
+        path, original = BAD_IMPORT
+        provider = FakeRepairProvider([
+            json.dumps({"filepath": path, "false_positive": True, "reason": self.REASON})
+        ])
+
+        diff = IntegrationAgent(provider=provider, retries=1, workspace=workspace).run(ps)
+
+        checks = diff["static_checks"]
+        assert ps.generated_code.backend[path] == original
+        assert checks["repaired_files"] == []
+        assert [d["reason"] for d in checks["dismissed"]] == [self.REASON]
+
+    def test_false_positive_without_reason_is_not_dismissed(self, workspace):
+        ps = make_import_state()
+        path, _ = BAD_IMPORT
+        provider = FakeRepairProvider([
+            false_positive_reply(path, {1: ""}),
+            false_positive_reply(path, {1: "  "}),
+        ])
+
+        diff = IntegrationAgent(provider=provider, retries=1, workspace=workspace).run(ps)
+
+        checks = diff["static_checks"]
+        assert checks["verdict"] == StaticVerdict.FAILED.value
+        assert checks["dismissed"] == []
+        assert provider.calls == 2
+
+    def test_one_finding_dismissed_and_another_repaired(self, workspace):
+        path = "output/backend/api/todo.py"
+        ps = make_state(files={
+            path: "from db.models import TodoItem\nfrom db.models import BoardItem\n",
+            "output/backend/db/models.py": "class User:\n    pass\n",
+        })
+        provider = FakeRepairProvider([
+            false_positive_reply(path, {1: self.REASON}, code="from db.models import TodoItem\n"),
+        ])
+
+        diff = IntegrationAgent(provider=provider, retries=1, workspace=workspace).run(ps)
+
+        checks = diff["static_checks"]
+        assert provider.calls == 1
+        assert checks["verdict"] == StaticVerdict.REPAIRED.value
+        assert checks["repaired_files"] == [path]
+        assert [d["finding"]["line"] for d in checks["dismissed"]] == [1]
+        assert not any(f["severity"] == "error" for f in checks["findings"])
+
+    def test_dismissed_findings_reach_the_run_summary_and_report(self, workspace, tmp_path):
+        from agents.utils import format_static_checks_summary, write_run_summary, write_static_checks_report
+
+        ps = make_import_state()
+        path, _ = BAD_IMPORT
+        provider = FakeRepairProvider([false_positive_reply(path, {1: self.REASON})])
+        IntegrationAgent(provider=provider, retries=1, workspace=workspace).run(ps)
+
+        write_static_checks_report(ps, workspace=workspace)
+        write_run_summary(ps, workspace=workspace)
+        summary = json.loads((tmp_path / "output" / "run_summary.json").read_text())
+        report = json.loads((tmp_path / "output" / "static_checks_report.json").read_text())
+
+        for checks in (summary["static_checks"], report):
+            assert checks["dismissed"][0]["reason"] == self.REASON
+            assert checks["dismissed"][0]["finding"]["file"] == path
+        assert summary["static_checks"]["dismissed_count"] == 1
+        assert report["counts"]["dismissed"] == 1
+        assert "dismissed: 1" in format_static_checks_summary(ps)
+
+
+class TestRepairPromptBans:
+    def test_repair_prompt_offers_false_positive_and_bans_workarounds(self, workspace):
+        ps = make_import_state()
+        path, _ = BAD_IMPORT
+        provider = FakeRepairProvider([repair_reply(path, GOOD_IMPORT[1])])
+        IntegrationAgent(provider=provider, retries=1, workspace=workspace).run(ps)
+
+        system, user = provider.prompts[0]
+        prompt = (system + "\n" + user).lower()
+        assert "false_positives" in prompt, "the reply format offers a false-positive answer"
+        assert "1. [python_imports] line 1" in user, "findings are numbered for dismissal"
+        assert "guess" in prompt and "method name" in prompt
+        assert "at runtime" in prompt and "identifier" in prompt
+        assert "broad exception" in prompt
