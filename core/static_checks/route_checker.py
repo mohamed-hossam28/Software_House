@@ -26,16 +26,18 @@ through either are indexed under their bare decorator path, which can only
 produce a false-positive warn (never a missed error or missed frontend match).
 """
 import ast
+import re
 from typing import Any
 
 from core.state import FindingSeverity, StaticFinding
 from core.static_checks.http_paths import (
+    TYPED_PARAM_TYPES,
     HTTPIndex,
     PathShape,
     contract_entries,
     normalize_path,
     path_shape,
-    shapes_match,
+    serves,
 )
 
 _ROUTE_DECORATORS = {"get", "post", "put", "delete", "patch", "head", "options"}
@@ -104,16 +106,14 @@ def _route_file_target(manifest: Any) -> str:
 
 
 def _implemented(method: str, shape: PathShape, routes: HTTPIndex) -> bool:
-    """True when a route implements *method* on *shape* (parameter slots match any value).
+    """True when a route implements *method* on *shape*.
 
-    Slot matching, not exact equality: a `/users/{id}` route serves a `/users/me`
-    contract in FastAPI, so it implements it.
+    An exact shape wins; otherwise slot matching applies: an untyped/`str`
+    `/users/{id}` route serves a `/users/me` contract in FastAPI, so it
+    implements it, while an int-typed `/todos/{todo_id}` does not serve
+    `/todos/count` (see http_paths typed slots).
     """
-    return any(
-        method in methods
-        for route_shape, methods in routes.items()
-        if shapes_match(shape, route_shape)
-    )
+    return serves(routes, method, shape)
 
 
 # ── Route extraction ─────────────────────────────────────────────────────────
@@ -121,6 +121,9 @@ def _implemented(method: str, shape: PathShape, routes: HTTPIndex) -> bool:
 
 def extract_backend_routes(files: dict[str, str]) -> HTTPIndex:
     """FastAPI routes in *files* as path shape → HTTP methods.
+
+    A path parameter typed int/float/UUID — by the handler's annotation or a
+    `{name:int}` path converter — becomes a typed slot ("{int}") in the shape.
 
     Covers every .py file passed in; frontend/other files are ignored.
     """
@@ -146,10 +149,56 @@ def _collect_routes(tree: ast.AST, routes: HTTPIndex) -> None:
     for node in ast.walk(tree):
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
+        param_types = _param_types(node)
         for decorator in node.decorator_list:
             for method, raw_path in _decorator_routes(decorator, prefixes):
-                shape = path_shape(normalize_path(raw_path))
+                typed_path = _typed_path(raw_path, param_types)
+                shape = path_shape(normalize_path(typed_path))
                 routes[shape] = routes.get(shape, frozenset()) | {method}
+
+
+_PARAM_RE = re.compile(r"\{\s*(\w+)\s*\}")
+_ANNOTATION_TYPES = {"int": "int", "float": "float", "UUID": "uuid"}
+
+
+def _param_types(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> dict[str, str]:
+    """{parameter name: "int"/"float"/"uuid"} for the handler's typed parameters."""
+    args = fn.args
+    types: dict[str, str] = {}
+    for arg in [*args.posonlyargs, *args.args, *args.kwonlyargs]:
+        kind = _annotation_type(arg.annotation)
+        if kind in TYPED_PARAM_TYPES:
+            types[arg.arg] = kind
+    return types
+
+
+def _annotation_type(annotation: ast.AST | None) -> str | None:
+    """Typed-slot kind of an annotation: int, float, UUID, uuid.UUID, Annotated[T, ...]."""
+    if isinstance(annotation, ast.Name):
+        return _ANNOTATION_TYPES.get(annotation.id)
+    if isinstance(annotation, ast.Attribute):
+        return _ANNOTATION_TYPES.get(annotation.attr)
+    if isinstance(annotation, ast.Subscript):
+        base = annotation.value
+        name = base.id if isinstance(base, ast.Name) else getattr(base, "attr", None)
+        if name == "Annotated":
+            inner = annotation.slice
+            if isinstance(inner, ast.Tuple) and inner.elts:
+                inner = inner.elts[0]
+            return _annotation_type(inner)
+    return None
+
+
+def _typed_path(raw_path: str, param_types: dict[str, str]) -> str:
+    """*raw_path* with each annotated `{name}` rewritten as a `{name:type}` converter.
+
+    Parameters that already carry a converter are left as written.
+    """
+    def rewrite(match: re.Match) -> str:
+        kind = param_types.get(match.group(1))
+        return "{" + match.group(1) + ":" + kind + "}" if kind else match.group(0)
+
+    return _PARAM_RE.sub(rewrite, raw_path)
 
 
 def _router_prefix(node: ast.AST) -> dict[str, str] | None:

@@ -228,3 +228,72 @@ class TestRunAllChecksIntegration:
             architecture=make_architecture([("GET", "/api/v1/todos")]),
         )
         assert findings == []
+
+
+def _url_findings(files, contracts=()):
+    findings = check_javascript(files, None, make_architecture(list(contracts)))
+    return [f for f in findings if f.check == "js_urls"]
+
+
+class TestRequestHelperScope:
+    def test_helper_body_forwarding_its_parameter_is_not_a_direct_call(self):
+        files = {
+            "output/backend/api/todo.py": '@app.get("/todos")\ndef f(): ...\n',
+            "output/frontend/api.js": (
+                "async function request(path, options = {}) {\n"
+                "  const res = await fetch(`/api${path}`, options);\n"
+                "  return res.json();\n"
+                "}\n"
+                "request('/todos');\n"
+            ),
+        }
+        assert _url_findings(files) == []
+
+    def test_member_call_on_unrelated_receiver_is_not_a_helper_call(self):
+        files = {
+            "output/backend/api/todo.py": '@app.get("/todos")\ndef f(): ...\n',
+            "output/frontend/app.js": (
+                "const api = {\n"
+                "  get(path) { return fetch(path); },\n"
+                "};\n"
+                "function request(path) { return fetch(path); }\n"
+                "const cache = new Map();\n"
+                "cache.get('/not-a-route');\n"
+                "client.request('/also-not-a-route');\n"
+                "api.get('/todos');\n"
+                "request('/todos');\n"
+            ),
+        }
+        assert _url_findings(files) == []
+
+    def test_helper_still_matched_on_its_own_object_and_bare_name(self):
+        files = {
+            "output/backend/api/todo.py": '@app.get("/todos")\ndef f(): ...\n',
+            "output/frontend/app.js": (
+                "const api = {\n"
+                "  get(path) { return fetch(path); },\n"
+                "};\n"
+                "function request(path) { return fetch(path); }\n"
+                "api.get('/ghosts');\n"
+                "request('/phantoms');\n"
+            ),
+        }
+        messages = sorted(f.message for f in _url_findings(files))
+        assert len(messages) == 2
+        assert "GET /ghosts" in messages[0]
+        assert "GET /phantoms" in messages[1]
+
+    def test_class_helper_matched_through_an_instance(self):
+        files = {
+            "output/backend/api/todo.py": '@app.get("/todos")\ndef f(): ...\n',
+            "output/frontend/app.js": (
+                "class Client {\n"
+                "  request(path) { return fetch(path); }\n"
+                "}\n"
+                "const client = new Client();\n"
+                "client.request('/ghosts');\n"
+            ),
+        }
+        findings = _url_findings(files)
+        assert len(findings) == 1
+        assert "GET /ghosts" in findings[0].message

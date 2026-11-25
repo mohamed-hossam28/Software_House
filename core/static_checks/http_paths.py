@@ -6,6 +6,12 @@ frontend checker (URL candidates from fetch/axios calls) and the backend
 route extractor (FastAPI route decorators), so both sides compare paths the
 same way: scheme/host and query strings stripped, trailing slashes removed,
 and `{id}` / `:id` parameter segments reduced to one shared placeholder slot.
+
+Typed slots — a backend parameter known to be int/float/UUID (a FastAPI
+annotation or a `{id:int}` path converter) becomes a typed slot ("{int}",
+"{float}", "{uuid}") that serves only literal segments of that kind, so
+`/todos/{todo_id}` with `todo_id: int` does not serve `/todos/count`. An
+untyped slot serves any segment, as a `str` parameter does in FastAPI.
 """
 import re
 from typing import Any
@@ -13,6 +19,15 @@ from typing import Any
 #: Parameter slot in a normalized path shape ("{id}", ":id", "{}" → "{}").
 PATH_SLOT = "{}"
 _ABSOLUTE_URL_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.\-]*://[^/]*")
+
+#: Typed slot per parameter type → the literal segments it serves.
+_TYPED_SLOTS = {
+    "{int}": re.compile(r"[0-9]+"),
+    "{float}": re.compile(r"[0-9]+(\.[0-9]+)?"),
+    "{uuid}": re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"),
+}
+#: Parameter types that make a typed slot ("int" → "{int}").
+TYPED_PARAM_TYPES = frozenset(slot[1:-1] for slot in _TYPED_SLOTS)
 
 #: PathShape — path reduced to comparable segments, parameters as PATH_SLOT.
 PathShape = tuple[str, ...]
@@ -39,21 +54,49 @@ def path_shape(path: str) -> PathShape:
     for segment in path.split("/"):
         if not segment:
             continue
-        if (
-            (segment.startswith("{") and segment.endswith("}"))
-            or segment.startswith(":")
-            or segment == "{P}"
-        ):
+        if segment.startswith("{") and segment.endswith("}"):
+            converter = segment[1:-1].partition(":")[2].strip().lower()
+            typed = "{" + converter + "}"
+            segments.append(typed if typed in _TYPED_SLOTS else PATH_SLOT)
+        elif segment.startswith(":"):
             segments.append(PATH_SLOT)
         else:
             segments.append(segment.lower())
     return tuple(segments)
 
 
+def _is_slot(segment: str) -> bool:
+    return segment.startswith("{") and segment.endswith("}")
+
+
+def _segments_match(a: str, b: str) -> bool:
+    """One segment pair: equal, slot vs slot, or a slot serving a literal."""
+    if a == b or (_is_slot(a) and _is_slot(b)) or PATH_SLOT in (a, b):
+        return True
+    slot, literal = (a, b) if _is_slot(a) else (b, a)
+    pattern = _TYPED_SLOTS.get(slot)
+    return pattern is not None and pattern.fullmatch(literal) is not None
+
+
 def shapes_match(call: PathShape, known: PathShape) -> bool:
-    """True when the two path shapes align, with parameter slots matching any value."""
+    """True when the two path shapes align segment by segment.
+
+    Untyped slots match any value; a typed slot matches any slot and only the
+    literal segments of its type.
+    """
     return len(call) == len(known) and all(
-        a == b or PATH_SLOT in (a, b) for a, b in zip(call, known)
+        _segments_match(a, b) for a, b in zip(call, known)
+    )
+
+
+def serves(index: HTTPIndex, method: str, shape: PathShape) -> bool:
+    """True when *index* defines *method* on *shape*: exact shape first, then slot matches."""
+    if method in index.get(shape, frozenset()):
+        return True
+    return any(
+        method in methods
+        for known, methods in index.items()
+        if shapes_match(shape, known)
     )
 
 
