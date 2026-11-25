@@ -11,6 +11,7 @@ from typing import Callable
 
 import httpx
 
+from core.runtime.browser import BrowserProbe, BrowserUnavailable
 from core.state import SmokeCheckResult, SmokeCheckStatus
 
 HEALTH_PATH = "/health"
@@ -50,3 +51,26 @@ def health_check(
                 message=f"the app did not answer GET {HEALTH_PATH} within {startup_timeout:g}s; last attempt: {last}",
             )
         sleep(min(poll_interval, remaining))
+
+
+def browser_check(probe: BrowserProbe, base_url: str) -> SmokeCheckResult:
+    """Load the app's root page in a browser; fail on any JS error, failed request or 4xx/5xx response.
+
+    Skipped (with the reason) when the host cannot run a browser. A failure lists
+    every problem, one per line, for repair to route to the frontend.
+    """
+    url = base_url.rstrip("/") + "/"
+    try:
+        page = probe.load(url)
+    except BrowserUnavailable as exc:
+        return SmokeCheckResult(check="browser", status=SmokeCheckStatus.SKIPPED, message=exc.reason)
+    problems = page.problems
+    if not problems:
+        return SmokeCheckResult(
+            check="browser", status=SmokeCheckStatus.PASSED,
+            message=f"GET {url} loaded in headless Chromium without errors",
+        )
+    return SmokeCheckResult(
+        check="browser", status=SmokeCheckStatus.FAILED,
+        message=f"GET {url} in headless Chromium: {len(problems)} problem(s)\n" + "\n".join(problems),
+    )

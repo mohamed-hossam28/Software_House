@@ -13,6 +13,7 @@ from core.runtime import DOCKER_RUNNER_MISSING
 from core.state import ProjectState, ProjectStatus, RuntimeVerdict, StaticVerdict
 from graph.graph import build_graph
 from tests.fixtures.fake_app_runner import FakeAppRunner
+from tests.fixtures.fake_browser_probe import FakeBrowserProbe
 from tests.fixtures.scripted_llm import STUB_REPLIES
 from tests.test_pipeline_graph import BACKEND_REPLIES, README, run_pipeline, scripted_providers
 
@@ -49,7 +50,7 @@ def quick_startup(monkeypatch):
 
 
 def run(workspace, providers, runner=None, project_id="runtime"):
-    graph = build_graph(providers, workspace, app_runner=runner)
+    graph = build_graph(providers, workspace, app_runner=runner, browser_probe=FakeBrowserProbe())
     state = ProjectState(project_id=project_id, project_name="TodoRuntime")
     state.requirements.raw_prompt = "Build a todo app that stores todos in SQLite."
     return run_pipeline(graph, state)
@@ -67,7 +68,7 @@ def test_a_healthy_app_passes_runtime_verification_and_the_run_completes(workspa
     assert visited[-4:] == ["integration", "runtime", "docs", "finalize"]
     assert final.static_checks.verdict == StaticVerdict.PASS
     assert final.runtime.verdict == RuntimeVerdict.PASSED
-    assert [(c.check, c.status.value) for c in final.runtime.smoke_checks] == [("health", "passed")]
+    assert [(c.check, c.status.value) for c in final.runtime.smoke_checks] == [("health", "passed"), ("browser", "passed")]
     assert final.status == ProjectStatus.COMPLETED
     assert (runner.starts, runner.stops) == (1, 1)
 

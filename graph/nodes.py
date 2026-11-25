@@ -30,6 +30,7 @@ from providers.llm.base import BaseLLMProvider
 
 if TYPE_CHECKING:
     from core.runtime import AppRunner
+    from core.runtime.browser import BrowserProbe
 
 logger = logging.getLogger(__name__)
 
@@ -309,11 +310,13 @@ def make_runtime_node(
     runner: "AppRunner | None" = None,
     mode: str | None = None,
     startup_timeout: float | None = None,
+    browser_probe: "BrowserProbe | None" = None,
 ) -> Callable[[dict], dict]:
     """
     Runtime verification node: starts the generated app through *runner*
     (default: the production app runner for RUNTIME_VERIFICATION), runs the
-    Smoke checks against it and records the runtime result in state.runtime.
+    Smoke checks against it (the browser one through *browser_probe*; default:
+    headless Chromium on the host) and records the runtime result in state.runtime.
     The runner is always stopped. Never fails the run.
     """
     from core.runtime import default_app_runner, verify_runtime
@@ -327,6 +330,7 @@ def make_runtime_node(
         before = ps.model_copy(deep=True)
         ps.runtime = verify_runtime(
             ps, workspace, runner or default_app_runner(), mode=mode, startup_timeout=startup_timeout,
+            browser_probe=browser_probe,
         )
         verdict = ps.runtime.verdict.value
         if verdict == "failed":

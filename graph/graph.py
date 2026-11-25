@@ -30,6 +30,7 @@ from graph.nodes import (
 from graph.edges import route_after_requirements
 from providers.llm.base import BaseLLMProvider
 from core.runtime import AppRunner
+from core.runtime.browser import BrowserProbe
 
 
 @dataclass(frozen=True)
@@ -79,6 +80,7 @@ def build_graph(
     workspace: Workspace | None = None,
     checkpointer=None,
     app_runner: AppRunner | None = None,
+    browser_probe: BrowserProbe | None = None,
 ):
     """
     Build and compile the pipeline graph.
@@ -87,7 +89,8 @@ def build_graph(
     files are written under. Defaults: the providers chosen by settings, the
     real project directory, and an in-memory checkpointer. *app_runner* is the
     app runner Runtime verification starts the generated app with; default: the
-    production runner for RUNTIME_VERIFICATION.
+    production runner for RUNTIME_VERIFICATION. *browser_probe* loads the app's
+    page for the browser Smoke check; default: headless Chromium on the host.
     """
     providers = providers or AgentProviders.from_settings()
     workspace = workspace or Workspace()
@@ -105,7 +108,7 @@ def build_graph(
     workflow.add_node("frontend", make_frontend_node(providers.frontend, workspace, providers.model_for("frontend")))
     workflow.add_node("test", make_test_node(providers.test, workspace, providers.model_for("test")))
     workflow.add_node("integration", make_integration_node(providers.integration, workspace, providers.model_for("integration")))
-    workflow.add_node("runtime", make_runtime_node(workspace, app_runner))
+    workflow.add_node("runtime", make_runtime_node(workspace, app_runner, browser_probe=browser_probe))
     workflow.add_node("docs", make_docs_node(providers.docs, workspace, providers.model_for("docs")))
     workflow.add_node("finalize", make_finalize_node(workspace))
 

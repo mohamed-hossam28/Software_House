@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import logging
 
+from core.runtime.browser import BrowserProbe, default_browser_probe
 from core.runtime.runner import AppRunner, RunnerUnavailable
-from core.runtime.smoke_checks import health_check
+from core.runtime.smoke_checks import browser_check, health_check
 from core.state import (
     ProjectState,
     RuntimeResult,
@@ -38,11 +39,13 @@ def verify_runtime(
     *,
     mode: str,
     startup_timeout: float,
+    browser_probe: BrowserProbe | None = None,
 ) -> RuntimeResult:
     """Run Runtime verification over *workspace*'s generated app and return its result.
 
     *state* is the run so far: the contract and Acceptance scenarios later steps
-    check against. Never raises; the runner is stopped on every path once started.
+    check against. *browser_probe* loads the app's page for the browser Smoke
+    check (default: headless Chromium on the host). Never raises; the runner is stopped on every path once started.
     """
     if mode == OFF:
         return skipped("RUNTIME_VERIFICATION=off")
@@ -50,7 +53,7 @@ def verify_runtime(
     checks: list[SmokeCheckResult] = []
     try:
         try:
-            runner.start(workspace)
+            base_url = runner.start(workspace)
         except RunnerUnavailable as exc:
             logger.warning("[Runtime] Skipped: %s", exc.reason)
             return skipped(exc.reason)
@@ -66,6 +69,12 @@ def verify_runtime(
         # Later steps plug in here, only once the app is up: the other Smoke
         # checks (contract routes, assets, browser), then the Acceptance
         # scenarios, then Failure triage and up to 3 repair rounds (restart).
+
+        if health.status == SmokeCheckStatus.PASSED:
+            browser = browser_check(browser_probe or default_browser_probe(), base_url)
+            if browser.status == SmokeCheckStatus.FAILED:
+                browser.log = _logs(runner)
+            checks.append(browser)
         return _result(checks)
     except Exception as exc:
         logger.exception("[Runtime] Runtime verification failed partway")
