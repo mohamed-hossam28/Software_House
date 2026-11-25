@@ -2,7 +2,6 @@ from pydantic import BaseModel, Field
 from typing import List, Dict, Any
 
 from core.entity_contract import Entity
-from core.state import APIErrorCase
 
 
 # ── Round 1 schemas ───────────────────────────────────────────────────────────
@@ -29,9 +28,11 @@ class APIContractSchema(BaseModel):
     description: str
     request_body: Dict[str, Any] = Field(default_factory=dict)
     response_body: Dict[str, Any] = Field(default_factory=dict)
-    success_status: int = Field(default=200, ge=200, le=299)
-    errors: List[APIErrorCase] = Field(default_factory=list)
-    used_by_frontend: bool = False
+    # Lenient on purpose: one bad value must not fail the whole contracts call.
+    # agents/architecture.py sanitises these (bad status -> 200, bad error dropped).
+    success_status: Any = 200
+    errors: Any = Field(default_factory=list)
+    used_by_frontend: Any = False
 
 class APIContractsSchema(BaseModel):
     api_contracts: List[APIContractSchema] = Field(default_factory=list)

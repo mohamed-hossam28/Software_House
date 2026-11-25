@@ -7,6 +7,7 @@ import pytest
 
 from core.entity_contract import render_entity_contract
 from core.state import (
+    APIContract,
     ArchData,
     FileManifest,
     ProjectState,
@@ -19,7 +20,9 @@ from agents.planner import (
     PlannerAgent,
     _build_manifest,
     _complexity_constraint,
+    _fmt_api_contracts,
     _generate_tasks_from_skeleton,
+    _inject_router_task,
     _has_cycle,
     _inject_scaffold_tasks,
     _is_backend_test,
@@ -542,3 +545,42 @@ def test_entrypoint_purpose_follows_the_serving_convention():
     tasks = {t.id: t for t in state.tasks.tasks}
     main = manifest["output/backend/main.py"]
     assert "StaticFiles(html=True)" in main.purpose + tasks[main.task_id].description
+
+
+# ── API contracts in the plan ────────────────────────────────────────────────
+
+CREATE_TODO = APIContract(
+    method="POST", path="/api/todos", description="Create a todo", success_status=201,
+    errors=[{"status": 422, "condition": "the title is blank"}], used_by_frontend=True,
+)
+HEALTH = APIContract(method="GET", path="/health", auth_required=False, description="Health check")
+
+
+def _router_plan(contracts: list[APIContract]) -> tuple[list[Task], dict]:
+    tasks = [Task(id="be-001", agent="backend", title="Todo service", description="svc", priority=1)]
+    manifest = {"output/backend/app/services/todo.py": FileManifest(
+        agent="backend", task_id="be-001", filepath="output/backend/app/services/todo.py", purpose="svc",
+    )}
+    return _inject_router_task(tasks, manifest, ArchData(api_contracts=contracts))
+
+
+def test_formatted_contracts_carry_success_status_and_error_cases():
+    text = _fmt_api_contracts([CREATE_TODO])
+
+    assert "201" in text
+    assert "422 when the title is blank" in text
+
+
+def test_router_task_carries_success_status_and_error_cases():
+    tasks, _ = _router_plan([CREATE_TODO])
+
+    router = tasks[-1]
+    assert "201" in router.description
+    assert "422 when the title is blank" in router.description
+
+
+def test_router_module_name_ignores_the_health_route():
+    _, manifest = _router_plan([HEALTH, CREATE_TODO])
+
+    assert any(p.endswith("/routes/todos.py") for p in manifest)
+    assert not any(p.endswith("/routes/health.py") for p in manifest)
