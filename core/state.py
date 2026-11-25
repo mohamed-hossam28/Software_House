@@ -947,6 +947,7 @@ class TriageRecord(BaseModel):
     reason:   str = ""
     file:     str = ""                                              # the file triage named, if any
     targets:  list[str] = Field(default_factory=list)              # files the failure was routed to for repair
+    survivors: dict[str, list[str]] = Field(default_factory=dict)  # target -> static errors its repair left
 
 
 class RuntimeResult(BaseModel):

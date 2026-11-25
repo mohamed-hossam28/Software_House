@@ -8,9 +8,11 @@ Each failed Smoke check and each failed Acceptance scenario is one
 to repair, in this order:
 
   1. the traceback file from the container log (the deepest frame in a
-     generated file);
+     generated file) -- except for a route failure answered with a non-5xx
+     status, where the route's handler comes first;
   2. the route's handler file, from the route checker's route map;
-  3. the frontend agent's files, for browser-check (and asset) failures;
+  3. for browser-check (and asset) failures, the frontend file the failure
+     (or triage) names, else the frontend agent's script files;
   4. the requirements file(s), for install failures.
 
 Failing those, the file triage named (when it is a generated file), then the
@@ -37,6 +39,8 @@ from core.state import (
 )
 from core.static_checks.http_paths import normalize_path, path_shape, serves
 from core.static_checks.route_checker import extract_backend_routes, route_file_target
+from core.runtime.docker_templates import CONTAINER_OUTPUT
+from core.workspace import FRONTEND_ROOT, OUTPUT_DIR, workspace_path
 
 #: At most this many runtime repair rounds (repair, static re-check, restart, re-verify).
 MAX_RUNTIME_REPAIR_ROUNDS = 3
@@ -47,7 +51,30 @@ RECORD_LOG_LINES = 60
 #: Smoke checks whose failures go to the frontend agent's files.
 FRONTEND_CHECKS = {"browser", "frontend_assets"}
 
+#: At most this many failures per round get a triage call; the rest count as `code` without one.
+MAX_TRIAGED_FAILURES = 10
+
+#: Static checks whose surviving error leaves a file unable to run.
+SYNTAX_CHECKS = frozenset({"python_syntax", "js_syntax"})
+
+#: Frontend files that run in the page: the browser check's likely culprits.
+SCRIPT_EXTENSIONS = (".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".vue", ".svelte")
+
 _FRAME_RE = re.compile(r'File "([^"]+)", line (\d+)')
+
+
+@dataclass
+class RepairResult:
+    """What one runtime repair of one file did: whether its code was rewritten,
+    and the static error findings that survived it ("[check] message")."""
+    rewritten: bool = False
+    survivors: list[str] = field(default_factory=list)
+    syntax_error: bool = False        # a survivor is a syntax error: the file cannot run
+
+    @property
+    def repaired(self) -> bool:
+        """True when the rewrite is worth a restart: rewritten and still parseable."""
+        return self.rewritten and not self.syntax_error
 
 
 @dataclass(frozen=True)
@@ -135,9 +162,9 @@ class Repairer(Protocol):
         """Judge *failure*: is the code or the scenario wrong? Never raises; unclear is `code`."""
         ...
 
-    def repair(self, state: ProjectState, filepath: str, problem: str) -> bool:
+    def repair(self, state: ProjectState, filepath: str, problem: str) -> RepairResult:
         """Repair *filepath* for *problem* (failure records plus triage's reasons) through the
-        owner repair path, re-running the static checks on it. True when its code was rewritten."""
+        owner repair path, re-running the static checks on it, and say what came of it."""
         ...
 
 
@@ -166,14 +193,30 @@ def known_files(state: ProjectState) -> list[str]:
 
 
 def traceback_file(log: str, files: Iterable[str]) -> str | None:
-    """The generated file of the deepest traceback frame in *log* that is one; None when none is."""
-    files = [f.replace("\\", "/") for f in files]
+    """The generated file of the deepest traceback frame in *log* that is one; None when none is.
+
+    A container frame maps to its workspace path by stripping the mount point
+    (CONTAINER_OUTPUT); a host frame (an in-process runner) by its path from an
+    `output/` folder. Each is compared exactly; frames outside are ignored.
+    """
+    known = {workspace_path(f) for f in files}
     for frame_path, _ in reversed(_FRAME_RE.findall(log or "")):
-        frame = "/" + frame_path.replace("\\", "/")
-        matches = [f for f in files if frame.endswith("/" + f)]
-        if matches:
-            return max(matches, key=len)
+        for candidate in _frame_workspace_paths(frame_path):
+            if candidate in known:
+                return candidate
     return None
+
+
+def _frame_workspace_paths(frame_path: str) -> list[str]:
+    """The workspace path(s) a traceback frame's file may be; none outside the output folder."""
+    frame = frame_path.replace("\\", "/")
+    mount = CONTAINER_OUTPUT.rstrip("/") + "/"
+    if frame.startswith(mount):
+        return [f"{OUTPUT_DIR}/{frame[len(mount):]}"]
+    if frame.startswith(mount.rsplit("/", 2)[0] + "/") or re.search(r"/(site|dist)-packages/", frame):
+        return []      # elsewhere in the container's workspace, or an installed package
+    marker = f"/{OUTPUT_DIR}/"
+    return [frame[i + 1:] for i in range(len(frame)) if frame.startswith(marker, i)]
 
 
 def route_handler_file(method: str, path: str, files: dict[str, str]) -> str | None:
@@ -194,6 +237,28 @@ def frontend_files(state: ProjectState) -> list[str]:
     return owned or sorted(state.generated_code.frontend)
 
 
+def named_frontend_file(failure: RuntimeFailure, frontend: Iterable[str]) -> str | None:
+    """The frontend file a browser/asset failure names: an asset URL or a JS error's source URL."""
+    smoke = failure.smoke
+    if smoke is None:
+        return None
+    text = "\n".join([smoke.message, *(f"{f.path} {f.reason}" for f in smoke.failures)])
+    root = FRONTEND_ROOT.rstrip("/")
+    for filepath in sorted(frontend, key=len, reverse=True):
+        rel = workspace_path(filepath)
+        if not rel.startswith(root + "/"):
+            continue
+        url_path = rel[len(root):]                       # 'output/frontend/a/b.js' -> '/a/b.js'
+        if re.search(re.escape(url_path) + r"(?![\w/.-])", text):
+            return filepath
+    return None
+
+
+def script_files(frontend: list[str]) -> list[str]:
+    """The frontend's script files; all of *frontend* when it has none."""
+    return [f for f in frontend if f.lower().endswith(SCRIPT_EXTENSIONS)] or frontend
+
+
 def requirements_files(state: ProjectState, failure: RuntimeFailure) -> list[str]:
     """The requirements file(s) of an install failure: the ones it names, else the planned ones."""
     named = list(failure.smoke.failure_files) if failure.smoke is not None else []
@@ -203,28 +268,58 @@ def requirements_files(state: ProjectState, failure: RuntimeFailure) -> list[str
 def repair_targets(state: ProjectState, failure: RuntimeFailure, triage: Triage) -> list[str]:
     """The file(s) to repair for a `code` *failure*, by the routing rules in order."""
     files = known_files(state)
+    generated = state.generated_code.all_files()
+    handlers = list(dict.fromkeys(
+        h for h in (route_handler_file(m, p, generated) for m, p in failure.routes()) if h))
+    if handlers and _answered_without_server_error(failure):
+        return handlers          # the route answered: a traceback in the log is not this failure's
     found = traceback_file(failure.log, files)
     if found:
         return [found]
-    generated = state.generated_code.all_files()
-    handlers = [h for h in (route_handler_file(m, p, generated) for m, p in failure.routes()) if h]
     if handlers:
-        return list(dict.fromkeys(handlers))
+        return handlers
+    named = known_file(triage.file, files)
     smoke = failure.smoke
     if smoke is not None and smoke.check in FRONTEND_CHECKS:
         frontend = frontend_files(state)
-        if triage.file in frontend:
-            return [triage.file]
+        in_failure = named_frontend_file(failure, frontend)
+        if in_failure:
+            return [in_failure]
+        if named and named in frontend:
+            return [named]
         if frontend:
-            return frontend
+            return script_files(frontend)
     if smoke is not None and smoke.failure_kind == "install":
         reqs = requirements_files(state, failure)
         if reqs:
             return reqs
-    if triage.file and triage.file in files:
-        return [triage.file]
+    if named:
+        return [named]
     fallback = route_file_target(state.code_manifest)
     return [fallback] if fallback else []
+
+
+def known_file(path: str, files: Iterable[str]) -> str | None:
+    """*path* as triage may write it ('backend/app.py', './backend/app.py') as the known
+    workspace path it names; None when it names none."""
+    path = (path or "").strip().replace("\\", "/")
+    while path.startswith("./"):
+        path = path[2:]
+    if not path.strip("/"):
+        return None
+    path = workspace_path(path)
+    return next((f for f in files if workspace_path(f) == path), None)
+
+
+def _answered_without_server_error(failure: RuntimeFailure) -> bool:
+    """True for a scenario or contract-route failure answered with a non-5xx status (no crash)."""
+    if failure.scenario is not None:
+        status = failure.scenario.actual.status
+        return status is not None and status < 500
+    smoke = failure.smoke
+    if smoke is None or smoke.check != "contract_routes" or smoke.failure_kind:
+        return False
+    return all(f.status is None or f.status < 500 for f in smoke.failures)
 
 
 def _shape(path: str):

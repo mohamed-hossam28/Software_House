@@ -349,3 +349,177 @@ def test_a_smoke_check_failure_is_never_a_scenario_verdict_and_a_failed_call_is_
 
     silent = TriageAgent(provider=ScriptedLLMProvider("triage"), retries=1)   # no scripted reply: the call fails
     assert silent.judge(ps, scenario_failure()).verdict == TriageVerdict.CODE
+
+
+# ── Review fixes (#61) ───────────────────────────────────────────────────────
+
+CSS = "output/frontend/assets/css/style.css"
+HTML = "output/frontend/index.html"
+
+
+def frontend_state() -> ProjectState:
+    ps = routed_state()
+    for path in (CSS, HTML):
+        ps.code_manifest.files[path] = FileManifest(task_id="t", filepath=path, agent="frontend", purpose="Page")
+    ps.generated_code.frontend.update({CSS: "", HTML: ""})
+    return ps
+
+
+def test_a_container_traceback_frame_maps_exactly_and_frames_outside_the_output_mount_are_ignored():
+    files = [ROUTES_A, ROUTES_B, MAIN_PY]
+    # A package frame that merely ends like a generated file is not one.
+    package = 'File "/opt/venv/lib/python3.12/site-packages/app/main.py", line 3, in <module>\n'
+    assert traceback_file(package, ["output/app/main.py", "app/main.py"]) is None
+    assert traceback_file('File "/workspace/other/output/backend/main.py", line 1\n', files) is None
+    # The mount point is stripped and the rest compared exactly.
+    assert traceback_file('File "/workspace/output/backend/main.py", line 3\n', files) == MAIN_PY
+    assert traceback_file('File "/workspace/output/backend/app/main.py", line 3\n', files) is None
+    # Planned paths written without the output/ prefix still match.
+    assert traceback_file('File "/workspace/output/backend/main.py", line 3\n', ["backend/main.py"]) == MAIN_PY
+
+
+def scenario_answered(status, path="/todos/5", log=TRACEBACK) -> RuntimeFailure:
+    failure = scenario_failure(path=path, log=log)
+    failure.scenario.actual = ScenarioResponse(status=status, body={"detail": "x"})
+    return failure
+
+
+def test_a_route_that_answered_without_a_server_error_goes_to_its_handler_not_an_old_traceback():
+    assert repair_targets(routed_state(), scenario_answered(422), Triage()) == [ROUTES_A]
+    assert repair_targets(routed_state(), scenario_answered(500), Triage()) == [ROUTES_B]
+    assert repair_targets(routed_state(), scenario_answered(None), Triage()) == [ROUTES_B]   # no answer: crash
+    missing = smoke_failure("contract_routes", log=TRACEBACK, failures=[
+        SmokeCheckFailure(method="PATCH", path="/todos/{todo_id}", reason="not published")])
+    assert repair_targets(routed_state(), missing, Triage()) == [ROUTES_A]
+    # With no handler to prefer, the traceback still routes.
+    assert repair_targets(routed_state(), scenario_answered(422, path="/nowhere"), Triage()) == [ROUTES_B]
+
+
+def test_a_browser_failure_targets_the_file_it_names_else_the_frontends_scripts():
+    ps = frontend_state()
+    js_error = smoke_failure("browser", message=(
+        "GET http://127.0.0.1:8000/ in headless Chromium: 1 problem(s)\n"
+        "JS error: TypeError: x is undefined (http://127.0.0.1:8000/assets/js/list.js:3:7)"))
+    assert repair_targets(ps, js_error, Triage()) == [JS_LIST]
+    asset = smoke_failure("frontend_assets", failures=[
+        SmokeCheckFailure(method="GET", path="/assets/css/style.css", status=404, reason="GET returned 404")])
+    assert repair_targets(ps, asset, Triage()) == [CSS]
+    # Nothing named: the script files only, never every HTML/CSS file.
+    vague = smoke_failure("browser", message="JS error: something broke")
+    assert repair_targets(ps, vague, Triage()) == sorted([JS_LIST, JS_MAIN])
+    assert repair_targets(ps, vague, Triage(file="frontend/index.html")) == [HTML]
+
+
+def test_triages_file_is_normalised_before_it_is_matched():
+    unknown_route = scenario_failure(method="GET", path="/nowhere")
+    for written in ("backend/main.py", "./backend/main.py", "output\\backend\\main.py", "/backend/main.py"):
+        assert repair_targets(routed_state(), unknown_route, Triage(file=written)) == [MAIN_PY], written
+    browser = smoke_failure("browser", message="JS error")
+    assert repair_targets(routed_state(), browser, Triage(file="./frontend/assets/js/list.js")) == [JS_LIST]
+
+
+# ── Repair round, driven through verify_runtime ──────────────────────────────
+
+class _CrashingApp:
+    """Never starts: every (re)start is a crash with a traceback in users.py."""
+
+    def __init__(self):
+        self.restarts = 0
+
+    def start(self, workspace, spec=None):
+        raise StartFailed("crash", "the app process exited", log=TRACEBACK)
+
+    def restart(self):
+        self.restarts += 1
+        raise StartFailed("crash", "the app process exited", log=TRACEBACK)
+
+    def logs(self, lines=200):
+        return TRACEBACK
+
+    def stop(self):
+        return None
+
+
+class _Repairer:
+    def __init__(self, result=None, triage_error=None):
+        self.result = result
+        self.triage_error = triage_error
+        self.triaged: list[str] = []
+        self.repaired: list[str] = []
+
+    def triage(self, state, failure):
+        if self.triage_error is not None:
+            raise self.triage_error
+        self.triaged.append(failure.name)
+        return Triage(reason="code")
+
+    def repair(self, state, filepath, problem):
+        self.repaired.append(filepath)
+        return self.result
+
+
+def test_a_repair_that_leaves_a_syntax_error_is_not_counted_and_does_not_restart(workspace):
+    from core.runtime.repair import RepairResult
+    from core.runtime.verification import verify_runtime
+
+    runner = _CrashingApp()
+    repairer = _Repairer(RepairResult(rewritten=True, syntax_error=True,
+                                      survivors=["[python_syntax] invalid syntax (line 4)"]))
+
+    result = verify_runtime(routed_state(), workspace, runner, mode="docker", startup_timeout=0.1,
+                            repairer=repairer)
+
+    assert repairer.repaired == [ROUTES_B]
+    assert runner.restarts == 0 and result.repair_rounds == 0
+    assert result.repaired_files == [] and result.verdict == RuntimeVerdict.FAILED
+    [record] = result.triage
+    assert record.survivors == {ROUTES_B: ["[python_syntax] invalid syntax (line 4)"]}
+
+
+def test_a_repair_with_non_syntax_survivors_still_restarts_and_records_them(workspace):
+    from core.runtime.repair import RepairResult
+    from core.runtime.verification import verify_runtime
+
+    runner = _CrashingApp()
+    repairer = _Repairer(RepairResult(rewritten=True, survivors=["[python_imports] no module x"]))
+
+    result = verify_runtime(routed_state(), workspace, runner, mode="docker", startup_timeout=0.1,
+                            repairer=repairer, max_rounds=1)
+
+    assert runner.restarts == 1 and result.repaired_files == [ROUTES_B]
+    assert result.triage[0].survivors == {ROUTES_B: ["[python_imports] no module x"]}
+
+
+def test_a_triage_or_routing_error_stops_repairing_and_keeps_the_last_passs_results(workspace):
+    from core.runtime.verification import verify_runtime
+
+    repairer = _Repairer(triage_error=RuntimeError("triage blew up"))
+
+    result = verify_runtime(routed_state(), workspace, _CrashingApp(), mode="docker", startup_timeout=0.1,
+                            repairer=repairer)
+
+    assert result.verdict == RuntimeVerdict.FAILED
+    assert [c.check for c in result.smoke_checks] == ["health"]       # no "runtime" check over it
+    assert result.smoke_checks[0].failure_kind == "crash"
+
+
+def test_at_most_max_triaged_failures_get_a_triage_call_per_round():
+    from core.runtime.repair import MAX_TRIAGED_FAILURES
+    from core.runtime.verification import _repair_round, _Run
+    from core.state import ScenarioResult, ScenarioStatus
+
+    failures = []
+    for n in range(MAX_TRIAGED_FAILURES + 3):
+        failure = scenario_failure().scenario
+        failure.scenario = failure.scenario.model_copy(update={"name": f"s{n}"})
+        failures.append(ScenarioResult(scenario=f"s{n}", requirement="FR-001",
+                                       status=ScenarioStatus.FAILED, failure=failure))
+    run_ = _Run(scenarios=failures)
+    repairer = _Repairer()
+
+    _repair_round(routed_state(), repairer, run_, 1)
+
+    assert len(repairer.triaged) == MAX_TRIAGED_FAILURES
+    assert len(run_.triage) == MAX_TRIAGED_FAILURES + 3
+    assert all(r.verdict == TriageVerdict.CODE and r.targets == [ROUTES_A] for r in run_.triage)
+    assert repairer.repaired == [ROUTES_A]                    # one repair call per target file

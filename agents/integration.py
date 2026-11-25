@@ -75,6 +75,7 @@ from core.state import (
     owner_layer,
     render_persistence_contract,
 )
+from core.runtime.repair import SYNTAX_CHECKS, RepairResult
 from core.static_checks import run_all_checks
 from core.static_checks.persistence_checker import PERSISTENCE_CHECKS
 from core.workspace import dotted_import
@@ -601,13 +602,15 @@ class IntegrationAgent(BaseAgent):
 
     # ── Runtime repair ─────────────────────────────────────────────────
 
-    def repair_runtime_failure(self, ps: ProjectState, filepath: str, problem: str) -> bool:
+    def repair_runtime_failure(self, ps: ProjectState, filepath: str, problem: str) -> RepairResult:
         """Repair *filepath* for a Runtime verification failure through the repair-by-owner path.
 
         *problem* (the failure records and triage's reasons) becomes one `runtime`
         error finding on the file. The repair loop rewrites the file, re-runs the
         static checks and repairs the static errors the rewrite left, within the
-        file's MAX_REPAIR_ROUNDS. True when the file's code was rewritten. Never raises.
+        file's MAX_REPAIR_ROUNDS. The result says whether the code was rewritten
+        and which static errors survived (a surviving syntax error means the
+        rewrite is not worth a restart). Never raises.
         """
         files = ps.generated_code.all_files()
         if filepath not in files:
@@ -621,12 +624,16 @@ class IntegrationAgent(BaseAgent):
             outcome = self._repair_loop(ps, files, [finding])
         except Exception as exc:
             logger.error("[IntegrationAgent] runtime repair of %s failed: %s", filepath, exc)
-            return False
-        for survivor in outcome.survivors.get(filepath, []):
-            if survivor.check != RUNTIME_CHECK:
-                logger.warning("[IntegrationAgent] %s still fails %s after runtime repair: %s",
-                               filepath, survivor.check, survivor.message)
-        return filepath in outcome.rewritten
+            return RepairResult()
+        survivors = [s for s in outcome.survivors.get(filepath, []) if s.check != RUNTIME_CHECK]
+        for survivor in survivors:
+            logger.warning("[IntegrationAgent] %s still fails %s after runtime repair: %s",
+                           filepath, survivor.check, survivor.message)
+        return RepairResult(
+            rewritten=filepath in outcome.rewritten,
+            survivors=[f"[{s.check}] {s.message}" for s in survivors],
+            syntax_error=any(s.check in SYNTAX_CHECKS for s in survivors),
+        )
 
     # ── Repair prompt ──────────────────────────────────────────────────
 

@@ -17,7 +17,7 @@ import logging
 from agents.base import BaseAgent
 from agents.integration import IntegrationAgent
 from agents.test import requirement_ids
-from core.runtime.repair import RuntimeFailure, Triage, contract_entries_for
+from core.runtime.repair import RepairResult, RuntimeFailure, Triage, contract_entries_for
 from core.state import ProjectState, TriageVerdict
 
 logger = logging.getLogger(__name__)
@@ -107,5 +107,5 @@ class RuntimeRepairer:
             return Triage(TriageVerdict.CODE, "no triage provider; counted as code")
         return self.triage_agent.judge(state, failure)
 
-    def repair(self, state: ProjectState, filepath: str, problem: str) -> bool:
+    def repair(self, state: ProjectState, filepath: str, problem: str) -> RepairResult:
         return self.integration.repair_runtime_failure(state, filepath, problem)

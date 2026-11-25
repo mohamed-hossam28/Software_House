@@ -399,3 +399,30 @@ def test_verification_records_the_start_failure_kind_and_log(workspace, kind):
     assert (check.failure_kind, check.log) == (kind, "the full log")
     assert check.failure_files == ["output/backend/requirements.txt"]
     assert runner.stops == 1
+
+
+def test_every_restart_clears_the_app_log_so_an_old_traceback_cannot_outlive_its_app(tmp_path):
+    # The runner runs `stop` (then install, then run) on every (re)start; `stop` clears the log.
+    import shutil
+    from core.runtime.docker_templates import DATA_DIR, PYTHON_FASTAPI
+
+    sh = shutil.which("sh")
+    if sh is None:
+        pytest.skip("no POSIX shell to run the start script")
+    run_dir, data_dir = tmp_path / "run", tmp_path / "data"
+    run_dir.mkdir()
+    data_dir.mkdir()
+    (data_dir / "app.db").write_text("old", encoding="utf-8")
+    script = tmp_path / "runtime.sh"
+    script.write_text(PYTHON_FASTAPI.start_script.replace("/home/app/run", run_dir.as_posix())
+                      .replace(DATA_DIR, data_dir.as_posix()), encoding="utf-8", newline="\n")
+    (run_dir / "app.log").write_text('Traceback (most recent call last):\n  File "old.py", line 1\n',
+                                     encoding="utf-8")
+
+    subprocess.run([sh, script.as_posix(), "stop"], check=True, timeout=30)
+    logs = subprocess.run([sh, script.as_posix(), "logs", "50"], check=True, timeout=30,
+                          capture_output=True, text=True)
+
+    assert (run_dir / "app.log").read_text(encoding="utf-8") == ""
+    assert "Traceback" not in logs.stdout
+    assert not (data_dir / "app.db").exists()

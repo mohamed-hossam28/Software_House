@@ -6,7 +6,7 @@ a broken app. Each template is a Dockerfile plus `runtime.sh`, the start script
 the Docker app runner drives inside the container:
 
   runtime.sh install <requirements files...>   install the app's dependencies into the venv
-  runtime.sh stop                              stop the app process and wipe the data folder
+  runtime.sh stop                              stop the app process, wipe the data folder, clear the log
   runtime.sh run                               start the app (detached by the runner)
   runtime.sh alive                             exit 0 while the app process runs
   runtime.sh logs <lines>                      the app's last log lines
@@ -122,6 +122,7 @@ case "$1" in
       rm -f "$PID"
     fi
     find {DATA_DIR} -mindepth 1 -delete
+    : >"$LOG"    # each (re)start logs afresh: an old traceback must not outlive its app
     ;;
   run)
     cd "$APP_DIR" || exit 1

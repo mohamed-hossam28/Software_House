@@ -24,7 +24,8 @@ from dataclasses import dataclass, field
 from core.runtime.browser import BrowserProbe, default_browser_probe
 from core.runtime.coverage import scenario_coverage
 from core.runtime.repair import (
-    MAX_RUNTIME_REPAIR_ROUNDS, Repairer, collect_failures, repair_targets,
+    MAX_RUNTIME_REPAIR_ROUNDS, MAX_TRIAGED_FAILURES, Repairer, RepairResult, Triage,
+    collect_failures, repair_targets,
 )
 from core.runtime.runner import AppRunner, RunnerUnavailable, RunSpec, StartFailed
 from core.runtime.scenario_runner import FAILURE_LOG_LINES, run_scenarios
@@ -95,7 +96,11 @@ def verify_runtime(
         # Failure triage and repair. An app that failed to start ran no
         # scenarios, so its log (with the traceback) goes to repair first.
         while repairer is not None and run.rounds < max_rounds and run.failed():
-            changed = _repair_round(state, repairer, run, run.rounds + 1)
+            try:
+                changed = _repair_round(state, repairer, run, run.rounds + 1)
+            except Exception:  # triage or routing broke: the last pass's results stand
+                logger.exception("[Runtime] Repair round %d failed; repairing stops", run.rounds + 1)
+                break
             if not changed:       # nothing was rewritten: another pass would see the same app
                 break
             run.rounds += 1
@@ -172,13 +177,19 @@ def _verify_pass(
 
 def _repair_round(state: ProjectState, repairer: Repairer, run: _Run, round_no: int) -> list[str]:
     """Triage every failure of the latest pass and repair the `code` ones, one
-    repair call per target file. Returns the files whose code was rewritten.
+    repair call per target file. Returns the files whose code was rewritten and
+    left runnable (a file whose repair left a syntax error is not one).
 
-    `scenario` verdicts are recorded in run.triage and not acted on here.
+    At most MAX_TRIAGED_FAILURES failures get a triage call; the rest count as
+    `code`. `scenario` verdicts are recorded in run.triage and not acted on here.
     """
     problems: dict[str, list[str]] = {}
-    for failure in collect_failures(run.checks, run.scenarios):
-        triage = repairer.triage(state, failure)
+    records: dict[str, list[TriageRecord]] = {}
+    for index, failure in enumerate(collect_failures(run.checks, run.scenarios)):
+        if index < MAX_TRIAGED_FAILURES:
+            triage = repairer.triage(state, failure)
+        else:
+            triage = Triage(TriageVerdict.CODE, "over the per-round triage limit; counted as code")
         record = TriageRecord(round=round_no, failure=failure.kind, name=failure.name,
                               verdict=triage.verdict, reason=triage.reason, file=triage.file)
         run.triage.append(record)
@@ -190,15 +201,25 @@ def _repair_round(state: ProjectState, repairer: Repairer, run: _Run, round_no: 
         for target in record.targets:
             problems.setdefault(target, []).append(
                 f"{failure.record()}\nTriage's reason: {triage.reason or '(none given)'}")
+            records.setdefault(target, []).append(record)
 
     changed: list[str] = []
-    for target, records in problems.items():
-        logger.info("[Runtime] Repair round %d: repairing %s (%d failure(s))", round_no, target, len(records))
+    for target, texts in problems.items():
+        logger.info("[Runtime] Repair round %d: repairing %s (%d failure(s))", round_no, target, len(texts))
         try:
-            if repairer.repair(state, target, "\n\n".join(records)):
-                changed.append(target)
+            result = repairer.repair(state, target, "\n\n".join(texts))
         except Exception as exc:  # a repair must never fail the run
             logger.error("[Runtime] Repairing %s failed: %s", target, exc)
+            continue
+        if not isinstance(result, RepairResult):
+            result = RepairResult(rewritten=bool(result))
+        if result.survivors:
+            for record in records[target]:
+                record.survivors[target] = list(result.survivors)
+        if result.repaired:
+            changed.append(target)
+        elif result.rewritten:
+            logger.warning("[Runtime] %s still has a syntax error after repair; not restarting for it", target)
     return changed
 
 
