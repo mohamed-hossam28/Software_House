@@ -40,6 +40,9 @@ Your job is to generate the complete source code for a backend file and its mani
 6. Follow the API contracts exactly (HTTP methods, paths, request/response models).
 7. Write clean, idiomatic code utilizing features of {backend_tech}.
 8. Include robust error handling and return appropriate error responses / HTTP status codes for {backend_tech}.
+9. If the project has a frontend, the entrypoint serves the frontend directory (`../frontend` from the backend root)
+   at `/`, registered after every API route (FastAPI: `app.mount("/", StaticFiles(directory=..., html=True))` last).
+   The HTML links its assets with relative paths, so never serve them only under `/static/...` or per-file routes.
 Return JSON: {{"code":"<full source>","classes":[{{"name":"<class name>","arguments":[{{"name":"<param>","type":"<type>","default":""}}],"docstring":"<desc>"}}],"functions":[{{"name":"<func name>","arguments":[{{"name":"<param>","type":"<type>","default":""}}],"return_type":"<type>","docstring":"<desc>"}}]}}
 
 {persistence}
