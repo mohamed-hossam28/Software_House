@@ -89,6 +89,10 @@ def runtime_snapshot(state: Any) -> dict[str, Any]:
         }
         for check in (getattr(runtime, "smoke_checks", None) or [])
     ]
+    def dump(value: Any) -> Any:
+        return value.model_dump(mode="json") if hasattr(value, "model_dump") else value
+
+    scenario_results = [dump(r) for r in (getattr(runtime, "scenario_results", None) or [])]
     verdict = enum_str(getattr(runtime, "verdict", "")) or "skipped"
     return {
         "verdict": verdict,
@@ -96,9 +100,11 @@ def runtime_snapshot(state: Any) -> dict[str, Any]:
         "smoke_checks_passed": sum(1 for c in smoke_checks if c["status"] == "passed"),
         "smoke_checks_failed": sum(1 for c in smoke_checks if c["status"] == "failed"),
         "smoke_checks": smoke_checks,
-        "scenario_results": list(getattr(runtime, "scenario_results", None) or []),
+        "scenarios_passed": sum(1 for r in scenario_results if r.get("status") == "passed"),
+        "scenarios_failed": sum(1 for r in scenario_results if r.get("status") == "failed"),
+        "scenario_results": scenario_results,
         "repaired_files": list(dict.fromkeys(getattr(runtime, "repaired_files", None) or [])),  # each file once
-        "dropped_scenarios": list(getattr(runtime, "dropped_scenarios", None) or []),
+        "dropped_scenarios": [dump(d) for d in (getattr(runtime, "dropped_scenarios", None) or [])],
         "coverage": dict(getattr(runtime, "coverage", None) or {}),
     }
 
@@ -111,7 +117,8 @@ def format_runtime_summary(state: Any) -> str:
     return (
         f"Runtime verdict: {runtime['verdict']} "
         f"(smoke checks passed: {runtime['smoke_checks_passed']}, "
-        f"failed: {runtime['smoke_checks_failed']})"
+        f"failed: {runtime['smoke_checks_failed']}; "
+        f"scenarios passed: {runtime['scenarios_passed']}, failed: {runtime['scenarios_failed']})"
     )
 
 
@@ -217,7 +224,8 @@ def write_run_summary(
             "static_checks": {**checks, "report_path": static_report_path},
             "runtime_verification": {
                 key: value for key, value in runtime_snapshot(state).items()
-                if key in ("verdict", "skip_reason", "smoke_checks_passed", "smoke_checks_failed")
+                if key in ("verdict", "skip_reason", "smoke_checks_passed", "smoke_checks_failed",
+                           "scenarios_passed", "scenarios_failed")
             } | {"report_path": runtime_report_path},
             "files": files,
             "errors": [

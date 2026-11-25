@@ -2,8 +2,11 @@
 Runtime verification: start the generated app through an app runner, run the
 Smoke checks against it, and record a verdict. The runner is always stopped.
 
-Verdicts: `passed` when every Smoke check passes; `failed` when one fails or the
-app cannot be started; `skipped` (with its reason) when RUNTIME_VERIFICATION is
+Once the app is up and no Smoke check failed, the Acceptance scenarios run in
+order (core/runtime/scenario_runner.py); each failed one carries a failure record.
+
+Verdicts: `passed` when every Smoke check and scenario passes; `failed` when one
+fails or the app cannot be started; `skipped` (with its reason) when RUNTIME_VERIFICATION is
 off or the runner cannot run anything. `repaired` arrives with runtime repair.
 """
 from __future__ import annotations
@@ -11,11 +14,15 @@ from __future__ import annotations
 import logging
 
 from core.runtime.browser import BrowserProbe, default_browser_probe
+from core.runtime.coverage import scenario_coverage
 from core.runtime.runner import AppRunner, RunnerUnavailable
+from core.runtime.scenario_runner import FAILURE_LOG_LINES, run_scenarios
 from core.runtime.smoke_checks import browser_check, health_check
 from core.state import (
     ProjectState,
     RuntimeResult,
+    ScenarioResult,
+    ScenarioStatus,
     RuntimeVerdict,
     SmokeCheckResult,
     SmokeCheckStatus,
@@ -51,6 +58,11 @@ def verify_runtime(
         return skipped("RUNTIME_VERIFICATION=off")
 
     checks: list[SmokeCheckResult] = []
+    scenarios: list[ScenarioResult] = []
+
+    def _result(checks: list[SmokeCheckResult]) -> RuntimeResult:
+        return _verdict(state, checks, scenarios)   # the scenarios run so far
+
     try:
         try:
             base_url = runner.start(workspace)
@@ -67,14 +79,21 @@ def verify_runtime(
         checks.append(health)
 
         # Later steps plug in here, only once the app is up: the other Smoke
-        # checks (contract routes, assets, browser), then the Acceptance
-        # scenarios, then Failure triage and up to 3 repair rounds (restart).
+        # checks (contract routes, assets, browser) before the scenarios, then
+        # Failure triage and up to 3 repair rounds (restart) after them.
 
         if health.status == SmokeCheckStatus.PASSED:
             browser = browser_check(browser_probe or default_browser_probe(), base_url)
             if browser.status == SmokeCheckStatus.FAILED:
                 browser.log = _logs(runner)
             checks.append(browser)
+
+        # The Acceptance scenarios run only once the Smoke checks ran with none failed.
+        if not any(check.status == SmokeCheckStatus.FAILED for check in checks):
+            scenarios.extend(run_scenarios(
+                state.acceptance_scenarios, runner.client(),
+                logs=lambda: runner.logs(FAILURE_LOG_LINES),
+            ))
         return _result(checks)
     except Exception as exc:
         logger.exception("[Runtime] Runtime verification failed partway")
@@ -87,12 +106,21 @@ def verify_runtime(
             logger.warning("[Runtime] Stopping the app runner failed: %s", exc)
 
 
-def _result(checks: list[SmokeCheckResult]) -> RuntimeResult:
-    failed = any(check.status == SmokeCheckStatus.FAILED for check in checks)
+def _verdict(state: ProjectState, checks: list[SmokeCheckResult], scenarios: list[ScenarioResult]) -> RuntimeResult:
+    failed = (any(check.status == SmokeCheckStatus.FAILED for check in checks)
+              or any(result.status == ScenarioStatus.FAILED for result in scenarios))
+    try:
+        coverage = scenario_coverage(state, state.acceptance_scenarios, scenarios)
+    except Exception as exc:  # reporting coverage must never fail the run
+        logger.warning("[Runtime] Coverage failed: %s", exc)
+        coverage = {}
     return RuntimeResult(
         verdict=RuntimeVerdict.FAILED if failed else RuntimeVerdict.PASSED,
         skip_reason="",
         smoke_checks=checks,
+        scenario_results=scenarios,
+        dropped_scenarios=list(state.dropped_scenarios),
+        coverage=coverage,
     )
 
 

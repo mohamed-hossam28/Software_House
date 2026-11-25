@@ -19,7 +19,7 @@ from functools import cache
 from datetime import datetime
 
 from core.entity_contract import Entity
-from core.acceptance import AcceptanceScenario, DroppedScenario, NotTestableRequirement
+from core.acceptance import AcceptanceScenario, DroppedScenario, NotTestableRequirement, StepExpectation
 
 
 # ────────────────────────────────────────────────────────────────────────────────
@@ -869,6 +869,48 @@ class SmokeCheckResult(BaseModel):
     log:     str = ""                                               # the app's recent log, on failure
 
 
+class ScenarioStatus(str, Enum):
+    PASSED = "passed"
+    FAILED = "failed"
+
+
+class ScenarioRequest(BaseModel):
+    """The request a scenario step sent, after saved values were substituted."""
+    method: str = ""
+    path:   str = ""
+    body:   Any = None
+
+
+class ScenarioResponse(BaseModel):
+    """What came back: the status and body, or the error when no response came (e.g. a timeout)."""
+    status: Optional[int] = None
+    body:   Any = None                                              # JSON, else text (truncated)
+    error:  str = ""
+
+
+class ScenarioFailure(BaseModel):
+    """
+    The failure record of one failed Acceptance scenario: everything Failure
+    triage needs to decide whether the code or the scenario is wrong.
+    """
+    scenario: AcceptanceScenario
+    step:     int                                                   # 1-based number of the failed step
+    request:  ScenarioRequest
+    expected: StepExpectation
+    actual:   ScenarioResponse
+    reasons:  list[str] = Field(default_factory=list)              # e.g. "status 500, expected 200"
+    log:      str = ""                                              # the app's recent log lines
+
+
+class ScenarioResult(BaseModel):
+    """One Acceptance scenario's run against the live app."""
+    scenario:    str                                                # its name
+    requirement: str
+    status:      ScenarioStatus
+    steps_run:   int = 0
+    failure:     Optional[ScenarioFailure] = None                   # set when status is failed
+
+
 class RuntimeResult(BaseModel):
     """Accumulated result of Runtime verification.
 
@@ -878,10 +920,10 @@ class RuntimeResult(BaseModel):
     verdict:           RuntimeVerdict = RuntimeVerdict.SKIPPED
     skip_reason:       str = "Runtime verification did not run"
     smoke_checks:      list[SmokeCheckResult] = Field(default_factory=list)
-    scenario_results:  list[dict[str, Any]] = Field(default_factory=list)   # Acceptance scenario results (later)
+    scenario_results:  list[ScenarioResult] = Field(default_factory=list)   # Acceptance scenarios, in run order
     repaired_files:    list[str] = Field(default_factory=list)              # runtime repairs (later)
-    dropped_scenarios: list[dict[str, Any]] = Field(default_factory=list)   # scenarios dropped after 2 fixes (later)
-    coverage:          dict[str, Any] = Field(default_factory=dict)         # by requirement and route (later)
+    dropped_scenarios: list[DroppedScenario] = Field(default_factory=list)  # dropped by the Test agent or after 2 fixes
+    coverage:          dict[str, Any] = Field(default_factory=dict)         # by requirement and route (core/runtime/coverage.py)
 
 
 class PerformanceMetrics(BaseModel):
