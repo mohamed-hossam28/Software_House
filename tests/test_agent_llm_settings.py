@@ -242,7 +242,7 @@ class _FakeProvider(BaseLLMProvider):
 def _providers(**overrides):
     import graph.graph as graph_module
     agents = ("requirements", "architecture", "planner", "database",
-              "backend", "frontend", "integration", "docs")
+              "backend", "frontend", "test", "integration", "docs")
     values = {agent: "open_router" for agent in agents}
     values.update(overrides)
     return graph_module.AgentProviders(**values)
