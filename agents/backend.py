@@ -40,6 +40,7 @@ Your job is to generate the complete source code for a backend file and its mani
 6. Follow the API contracts exactly (HTTP methods, paths, request/response models).
 7. Write clean, idiomatic code utilizing features of {backend_tech}.
 8. Include robust error handling and return appropriate error responses / HTTP status codes for {backend_tech}.
+9. Do NOT write tests (no test functions, test classes or test fixtures): the Test agent owns the test suite.
 Return JSON: {{"code":"<full source>","classes":[{{"name":"<class name>","arguments":[{{"name":"<param>","type":"<type>","default":""}}],"docstring":"<desc>"}}],"functions":[{{"name":"<func name>","arguments":[{{"name":"<param>","type":"<type>","default":""}}],"return_type":"<type>","docstring":"<desc>"}}]}}
 
 {persistence}
