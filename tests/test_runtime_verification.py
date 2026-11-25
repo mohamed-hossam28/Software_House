@@ -9,7 +9,6 @@ import json
 import pytest
 
 from core.config import settings
-from core.runtime import DOCKER_RUNNER_MISSING
 from core.state import ProjectState, ProjectStatus, RuntimeVerdict, StaticVerdict
 from graph.graph import build_graph
 from tests.fixtures.fake_app_runner import FakeAppRunner
@@ -148,11 +147,27 @@ def test_runtime_verification_off_skips_without_starting_anything(workspace, mon
     assert final.status == ProjectStatus.COMPLETED
 
 
-def test_the_default_runner_skips_until_the_docker_runner_exists(workspace):
+def test_the_default_runner_is_docker_and_skips_when_the_engine_never_comes_up(workspace, monkeypatch):
+    from core.runtime import docker_runner
+    from core.runtime.docker_runner import CommandResult
+
+    clock = {"now": 0.0}
+
+    def advance(seconds):
+        clock["now"] += seconds
+
+    def engine_down(args, timeout=None):
+        return CommandResult(1, "", "cannot connect to the Docker daemon")
+
+    real = docker_runner.DockerAppRunner
+    monkeypatch.setattr(docker_runner, "DockerAppRunner", lambda: real(
+        docker=engine_down, clock=lambda: clock["now"], sleep=advance,
+        start_engine=lambda: None, notify=lambda message: None))
+
     _, final = run(workspace, providers_with_main(HEALTHY_MAIN), None, "runtime-default")
 
     assert final.runtime.verdict == RuntimeVerdict.SKIPPED
-    assert final.runtime.skip_reason == DOCKER_RUNNER_MISSING
+    assert "Docker engine is not running" in final.runtime.skip_reason
     assert final.status == ProjectStatus.COMPLETED
 
 

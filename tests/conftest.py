@@ -22,3 +22,11 @@ def _no_real_browser(monkeypatch):
     from core.runtime import verification
     from tests.fixtures.fake_browser_probe import FakeBrowserProbe
     monkeypatch.setattr(verification, "default_browser_probe", FakeBrowserProbe)
+
+
+@pytest.fixture(autouse=True)
+def no_real_runtime_verification(monkeypatch):
+    """Tests never start a real Docker container unless they ask for one: the
+    default app runner is the Docker runner, so Runtime verification is off by default."""
+    from core.config import settings
+    monkeypatch.setattr(settings, "runtime_verification", "off")

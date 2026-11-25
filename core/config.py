@@ -116,6 +116,14 @@ class Settings(BaseSettings):
     # Seconds the started app has to answer GET /health (the health Smoke check).
     runtime_startup_timeout: float = Field(
         60.0, validation_alias=AliasChoices("RUNTIME_STARTUP_TIMEOUT", "runtime_startup_timeout"))
+    # Seconds the app's dependency install may take inside the container.
+    runtime_install_timeout: float = Field(
+        300.0, validation_alias=AliasChoices("RUNTIME_INSTALL_TIMEOUT", "runtime_install_timeout"))
+    # CPU and memory limits of the Runtime verification container.
+    runtime_docker_cpus: float = Field(
+        2.0, validation_alias=AliasChoices("RUNTIME_DOCKER_CPUS", "runtime_docker_cpus"))
+    runtime_docker_memory: str = Field(
+        "2g", validation_alias=AliasChoices("RUNTIME_DOCKER_MEMORY", "runtime_docker_memory"))
 
     @field_validator("runtime_verification", mode="before")
     @classmethod

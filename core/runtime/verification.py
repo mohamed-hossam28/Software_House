@@ -15,7 +15,7 @@ import logging
 
 from core.runtime.browser import BrowserProbe, default_browser_probe
 from core.runtime.coverage import scenario_coverage
-from core.runtime.runner import AppRunner, RunnerUnavailable
+from core.runtime.runner import AppRunner, RunnerUnavailable, RunSpec, StartFailed
 from core.runtime.scenario_runner import FAILURE_LOG_LINES, run_scenarios
 from core.runtime.smoke_checks import (
     browser_check, contract_routes_check, frontend_assets_check, health_check,
@@ -67,10 +67,16 @@ def verify_runtime(
 
     try:
         try:
-            base_url = runner.start(workspace)
+            base_url = runner.start(workspace, RunSpec.from_state(state))
         except RunnerUnavailable as exc:
             logger.warning("[Runtime] Skipped: %s", exc.reason)
             return skipped(exc.reason)
+        except StartFailed as exc:
+            check = _failed("health", f"the app failed to start ({exc.kind}): {exc}", runner)
+            check.log = exc.log or check.log
+            check.failure_kind, check.failure_files = exc.kind, exc.files
+            checks.append(check)
+            return _result(checks)
         except Exception as exc:
             checks.append(_failed("health", f"the app failed to start: {type(exc).__name__}: {exc}", runner))
             return _result(checks)

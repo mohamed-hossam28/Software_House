@@ -106,7 +106,7 @@ class _UpApp:
 
         self._client = httpx.Client(base_url="http://app", transport=httpx.MockTransport(handler))
 
-    def start(self, workspace):
+    def start(self, workspace, spec=None):
         return "http://app"
 
     def client(self):

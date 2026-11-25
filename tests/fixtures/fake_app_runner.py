@@ -51,7 +51,7 @@ class FakeAppRunner:
 
     # ── AppRunner ────────────────────────────────────────────────────────────
 
-    def start(self, workspace: Workspace) -> str:
+    def start(self, workspace: Workspace, spec=None) -> str:
         if self.unavailable:
             raise RunnerUnavailable(self.unavailable)
         self.starts += 1
