@@ -168,10 +168,72 @@ def test_the_runner_is_stopped_when_the_node_fails_partway(workspace):
     assert final.status == ProjectStatus.COMPLETED_WITH_FAILURES
 
 
-def test_runtime_verification_setting_accepts_docker_and_off_only():
+@pytest.mark.parametrize("value, expected", [
+    ("docker", "docker"), ("DOCKER", "docker"), ("", "docker"), ("true", "docker"), ("1", "docker"),
+    ("yes", "docker"), ("on", "docker"), ("off", "off"), ("OFF", "off"), ("false", "off"), ("0", "off"),
+    ("no", "off"), ("none", "off"), (" Off ", "off"), (False, "off"), (True, "docker"),
+])
+def test_runtime_verification_setting_normalises_aliases(value, expected):
     from core.config import Settings
 
-    assert Settings(RUNTIME_VERIFICATION="OFF").runtime_verification == "off"
+    assert Settings(_env_file=None, RUNTIME_VERIFICATION=value).runtime_verification == expected
+
+
+def test_runtime_verification_setting_defaults_to_docker():
+    from core.config import Settings
+
     assert Settings(_env_file=None).runtime_verification == "docker"
-    with pytest.raises(ValueError):
-        Settings(RUNTIME_VERIFICATION="subprocess")
+
+
+def test_an_unknown_runtime_verification_value_falls_back_to_docker_with_a_warning(caplog):
+    from core.config import Settings
+
+    with caplog.at_level("WARNING"):
+        assert Settings(_env_file=None, RUNTIME_VERIFICATION="subprocess").runtime_verification == "docker"
+    assert "subprocess" in caplog.text
+
+
+def test_a_runner_factory_that_raises_skips_and_the_run_continues(workspace, monkeypatch):
+    import core.runtime
+
+    def broken_factory():
+        raise RuntimeError("no runner for you")
+
+    monkeypatch.setattr(core.runtime, "default_app_runner", broken_factory)
+
+    visited, final = run(workspace, providers_with_main(HEALTHY_MAIN), None, "runtime-factory")
+
+    assert visited[-4:] == ["integration", "runtime", "docs", "finalize"]
+    assert final.runtime.verdict == RuntimeVerdict.SKIPPED
+    assert "no runner for you" in final.runtime.skip_reason
+    assert final.status == ProjectStatus.COMPLETED
+
+
+def test_an_unexpected_error_in_the_node_records_a_failed_result_and_the_run_continues(workspace, monkeypatch):
+    import graph.nodes
+
+    def broken_diff(before, after):
+        raise RuntimeError("diff exploded")
+
+    monkeypatch.setattr(graph.nodes, "diff_state", broken_diff)
+    runner = FakeAppRunner()
+
+    visited, final = run(workspace, providers_with_main(HEALTHY_MAIN), runner, "runtime-unexpected")
+
+    assert visited[-2:] == ["docs", "finalize"]
+    assert final.runtime.verdict == RuntimeVerdict.FAILED
+    assert "diff exploded" in final.runtime.smoke_checks[-1].message
+    assert any(e["agent"] == "runtime" and "diff exploded" in e["message"] for e in final.errors)
+
+
+def test_a_run_that_already_failed_skips_without_starting_anything(workspace):
+    from graph.nodes import make_runtime_node
+
+    runner = FakeAppRunner()
+    state = ProjectState(project_id="runtime-failed", status=ProjectStatus.FAILED)
+
+    update = make_runtime_node(workspace, runner, mode="docker")(state.model_dump(mode="json"))
+
+    assert update["runtime"]["verdict"] == "skipped"
+    assert update["runtime"]["skip_reason"] == "run already failed"
+    assert (runner.starts, runner.stops) == (0, 0)
