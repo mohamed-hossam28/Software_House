@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from pydantic import Field, AliasChoices
-from typing import Optional
+from pydantic import Field, AliasChoices, field_validator
+from typing import Literal, Optional
 import os
 
 #: Every agent that can be given its own LLM provider and model in `.env`
@@ -103,6 +103,18 @@ class Settings(BaseSettings):
     triage_model: Optional[str] = None
     docs_provider: Optional[str] = None
     docs_model: Optional[str] = None
+
+    # Runtime verification: `docker` runs the generated app in a container, `off` skips it.
+    runtime_verification: Literal["docker", "off"] = Field(
+        "docker", validation_alias=AliasChoices("RUNTIME_VERIFICATION", "runtime_verification"))
+    # Seconds the started app has to answer GET /health (the health Smoke check).
+    runtime_startup_timeout: float = Field(
+        60.0, validation_alias=AliasChoices("RUNTIME_STARTUP_TIMEOUT", "runtime_startup_timeout"))
+
+    @field_validator("runtime_verification", mode="before")
+    @classmethod
+    def _normalize_runtime_verification(cls, value):
+        return (value or "docker").strip().lower() if isinstance(value, str) or value is None else value
 
     default_max_tokens: Optional[int] = Field(None, validation_alias=AliasChoices("DEFAULT_MAX_TOKENS", "default_max_tokens"))
     default_retries: Optional[int]    = Field(None, validation_alias=AliasChoices("DEFAULT_RETRIES", "default_retries"))
