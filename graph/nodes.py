@@ -330,8 +330,10 @@ def make_runtime_node(
         )
         verdict = ps.runtime.verdict.value
         if verdict == "failed":
-            failures = [c for c in ps.runtime.smoke_checks if c.status.value == "failed"]
-            ps.log_error("runtime", "; ".join(f"{c.check}: {c.message}" for c in failures))
+            failures = [f"{c.check}: {c.message}" for c in ps.runtime.smoke_checks if c.status.value == "failed"]
+            failures += [f"scenario '{r.scenario}' step {r.failure.step}: {'; '.join(r.failure.reasons)}"
+                         for r in ps.runtime.scenario_results if r.failure is not None]
+            ps.log_error("runtime", "; ".join(failures))
         logger.info("[GraphNode] Runtime verdict: %s%s", verdict,
                     f" ({ps.runtime.skip_reason})" if verdict == "skipped" else "")
         return diff_state(before, ps)
