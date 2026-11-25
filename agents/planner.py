@@ -16,7 +16,7 @@ import logging
 from threading import Lock
 from typing import Any
 
-from .base import BaseAgent, DEFAULT_MODEL, DEFAULT_MAX_TOKENS, DEFAULT_RETRIES, DEFAULT_BACKOFF
+from .base import BaseAgent, DEFAULT_MAX_TOKENS, DEFAULT_RETRIES, DEFAULT_BACKOFF
 from providers.llm.base import BaseLLMProvider
 from core.workspace import (
     BACKEND_ROOT, FRONTEND_ROOT, connection_module_path, dotted_import, relative_import, reroot,
@@ -1084,7 +1084,7 @@ class PlannerAgent(BaseAgent):
 
     def __init__(
         self,
-        model: str = DEFAULT_MODEL,
+        model: str | None = None,
         max_tokens: int = DEFAULT_MAX_TOKENS,
         max_retries: int = DEFAULT_RETRIES,
         retries: int | None = None,

@@ -13,6 +13,7 @@ AGENTS: tuple[str, ...] = (
 
 #: Each LLM provider's own default model, by provider name (aliases included).
 #: A model name is only ever sent to the provider it was chosen for.
+#: The single source of truth: provider classes take their defaults from here.
 PROVIDER_DEFAULT_MODELS: dict[str, str] = {
     "gemini": "gemini-2.0-flash",
     "anthropic": "claude-sonnet-4-6",
@@ -143,7 +144,22 @@ class Settings(BaseSettings):
     @property
     def model_name(self) -> str:
         """The default model: DEFAULT_MODEL, or else DEFAULT_PROVIDER's own default model."""
-        return _blank_to_none(self.default_model) or default_model_for(self.default_provider)
+        model = _blank_to_none(self.default_model)
+        if model:
+            return model
+        try:
+            return default_model_for(self.default_provider)
+        except ValueError as exc:
+            raise ValueError(f"DEFAULT_PROVIDER='{self.default_provider}': {exc}") from None
+
+    def validate_llm_settings(self) -> None:
+        """
+        Check every agent's provider setting (and DEFAULT_PROVIDER) once, at
+        startup. Raises ValueError with a one-line message naming the bad setting.
+        """
+        _ = self.model_name
+        for agent in AGENTS:
+            self.agent_llm(agent)
 
     def agent_llm(self, agent: str) -> AgentLLM:
         """
@@ -171,26 +187,30 @@ class Settings(BaseSettings):
 
     @property
     def api_key(self) -> Optional[str]:
-        provider = self.default_provider.lower().strip()
-        if provider == "gemini":
-            return self.gemini_api
-        elif provider == "anthropic":
-            return self.anthropic_api
-        elif provider in ("open_router", "openrouter"):
-            return self.open_router_api
-        elif provider == "orca_router":
-            return self.orca_router_api
-        elif provider == "token_router":
-            return self.token_router_api
-        elif provider in ("groq", "qrok"):
-            return self.groq_api
-        elif provider == "nara":
-            return self.nara_api
-        elif provider == "apinex":
-            return self.apinex_api
-        elif provider in ("agent_router", "agentrouter"):
-            return self.agent_router_api
-        return None
-    
+        """DEFAULT_PROVIDER's API key."""
+        return self.api_key_for(self.default_provider)
+
+    def api_key_for(self, provider: str) -> Optional[str]:
+        """*provider*'s API key from settings (`.env` or environment), or None."""
+        attribute = _API_KEY_SETTINGS.get(_normalize_provider(provider))
+        return getattr(self, attribute) if attribute else None
+
+
+#: The settings field holding each provider's API key, by provider name (aliases included).
+_API_KEY_SETTINGS: dict[str, str] = {
+    "gemini": "gemini_api",
+    "anthropic": "anthropic_api",
+    "open_router": "open_router_api",
+    "openrouter": "open_router_api",
+    "orca_router": "orca_router_api",
+    "token_router": "token_router_api",
+    "groq": "groq_api",
+    "qrok": "groq_api",
+    "nara": "nara_api",
+    "apinex": "apinex_api",
+    "agent_router": "agent_router_api",
+    "agentrouter": "agent_router_api",
+}
+
 
 settings = Settings()

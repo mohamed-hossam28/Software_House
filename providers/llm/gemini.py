@@ -1,4 +1,5 @@
 import os
+from core.config import PROVIDER_DEFAULT_MODELS
 from providers.llm.base import BaseLLMProvider, LLMResponse
 from google import genai 
 # pyrefly: ignore [missing-import]
@@ -18,8 +19,7 @@ class GeminiProvider(BaseLLMProvider):
         
         key = (
             api_key 
-            or (settings.api_key if settings.default_provider.lower().strip() == "gemini" else None)
-            or settings.gemini_api
+            or settings.api_key_for("gemini")
             or os.environ.get("GEMINI_API_KEY") 
             or os.environ.get("gemini_api")
         )
@@ -36,14 +36,14 @@ class GeminiProvider(BaseLLMProvider):
         self,
         system_prompt: str,
         user_message:  str,
-        model:         str   = "gemini-2.0-flash",
+        model:         str   = "",
         max_tokens:    int   = 8192,
         temperature:   float = 0.2,
         stream:        bool  = False,
         chunk_callback: Optional[Callable[[str], None]] = None,
     ) -> LLMResponse:
  
-        actual_model = model
+        actual_model = model or PROVIDER_DEFAULT_MODELS["gemini"]
         if actual_model.startswith("gemini/"):
             actual_model = actual_model[len("gemini/"):]
 

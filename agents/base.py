@@ -7,7 +7,7 @@ from abc import ABC, abstractmethod
 from threading import Lock
 from typing import Any, Optional
 
-from core.config import settings
+from core.config import default_model_for, settings
 from core.state import ProjectState, diff_state
 from core.workspace import Workspace
 from providers.llm.base import BaseLLMProvider, LLMResponse
@@ -15,7 +15,6 @@ from providers.llm.llmFactory import LLMFactory as llmFactory
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_MODEL = settings.model_name
 DEFAULT_MAX_TOKENS = settings.default_max_tokens or 8192
 DEFAULT_RETRIES    = settings.default_retries or 3
 DEFAULT_BACKOFF    = settings.default_backoff or 2.0
@@ -66,7 +65,7 @@ def deep_unescape(data: Any) -> Any:
 class BaseAgent(ABC):
     def __init__(
         self,
-        model: str = DEFAULT_MODEL,
+        model: str | None = None,
         max_tokens: int = DEFAULT_MAX_TOKENS,
         max_retries: int = DEFAULT_RETRIES,
         retries: int | None = None,
@@ -76,8 +75,18 @@ class BaseAgent(ABC):
         workspace: Workspace | None = None,
     ):
         """Initialize the base agent. *workspace* is the output root generated
-        files are written under; it defaults to the real project directory."""
+        files are written under; it defaults to the real project directory.
+        *model* defaults to the provider's own default model: a provider
+        instance keeps its own, a provider name gets that provider's, and no
+        provider gets the default model (DEFAULT_MODEL / DEFAULT_PROVIDER's)."""
         self.workspace = workspace if workspace is not None else Workspace()
+        if model is None:
+            if isinstance(provider, str):
+                model = default_model_for(provider)
+            elif provider is not None:
+                model = ""
+            else:
+                model = settings.model_name
         self.model = model
         self.max_tokens = max_tokens
         self.max_retries = retries if retries is not None else max_retries

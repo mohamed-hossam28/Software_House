@@ -21,10 +21,11 @@ import shutil
 import tempfile
 from typing import Callable, Optional
 
+from core.config import PROVIDER_DEFAULT_MODELS
 from providers.llm.base import BaseLLMProvider, LLMResponse
 from providers.llm.cli_runner import CLIProviderError, run_cli
 
-DEFAULT_MODEL = "opencode/deepseek-v4.1-flash-free"
+DEFAULT_MODEL = PROVIDER_DEFAULT_MODELS["opencode"]
 DEFAULT_TIMEOUT = 900.0
 DEFAULT_WSL_BIN = "~/.opencode/bin/opencode"
 

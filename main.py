@@ -65,7 +65,20 @@ def configure_run_logging(log_path: str | None = None) -> str:
     return path
 
 
+def validate_llm_settings() -> None:
+    """
+    Check every agent's LLM provider setting once, before any agent or graph is
+    built; a bad one exits with a one-line error naming the setting.
+    """
+    from core.config import settings
+    try:
+        settings.validate_llm_settings()
+    except ValueError as exc:
+        raise SystemExit(f"Invalid LLM settings: {exc}") from None
+
+
 def run_pipeline(prompt: str, project_name: str = "MySoftwareProject", max_rounds: int = 3):
+    validate_llm_settings()
     configure_run_logging()
     # Import project modules only after the tee is active so dependency/provider
     # warnings emitted during import are preserved in output/logs.txt.

@@ -1,5 +1,6 @@
 import anthropic
 import os 
+from core.config import PROVIDER_DEFAULT_MODELS
 from providers.llm.base import BaseLLMProvider, LLMResponse
 from typing import Callable, Optional
  
@@ -11,7 +12,7 @@ class AnthropicProvider(BaseLLMProvider):
         # api_key=None → SDK reads ANTHROPIC_API_KEY from environment automatically
         key = (
             api_key 
-            or (settings.api_key if settings.default_provider.lower().strip() == "anthropic" else None)
+            or settings.api_key_for("anthropic")
             or os.environ.get("ANTHROPIC_API_KEY")
         )
         self.client = anthropic.Anthropic(
@@ -27,13 +28,14 @@ class AnthropicProvider(BaseLLMProvider):
         self,
         system_prompt: str,
         user_message:  str,
-        model:         str   = "claude-sonnet-4-6",
+        model:         str   = "",
         max_tokens:    int   = 8192,
         temperature:   float = 0.2,
         stream:        bool  = False,
         chunk_callback: Optional[Callable[[str], None]] = None,
     ) -> LLMResponse:
- 
+        model = model or PROVIDER_DEFAULT_MODELS["anthropic"]
+
         if stream:
             chunks: list[str] = []
             input_tokens = 0
