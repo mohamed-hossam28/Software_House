@@ -30,6 +30,15 @@ COMPLETE_SRS = {
     "clarifying_questions": [],
 }
 
+#: Test agent script: one Acceptance scenario that matches the contract, so no fix call.
+TEST_SCENARIOS = {
+    "scenarios": [{
+        "name": "list todos", "requirement": "FR-001",
+        "steps": [{"call": "GET /api/todos", "expect": {"status": 200, "fields": {}}}],
+    }],
+    "not_testable_by_api": [],
+}
+
 #: Architecture script: one reply that satisfies each of its three sub-calls.
 ARCHITECTURE = {
     "tech_stack": {"backend": "FastAPI (Python 3.12)", "frontend": "HTML + Vanilla JS"},
@@ -81,6 +90,7 @@ def scripted_providers(backend_replies: dict | None = None, integration_calls: l
         database=database,
         backend=backend,
         frontend=scripted_coding_agent("frontend", TODO_LLM_FILES["frontend"]),
+        test=ScriptedLLMProvider("test", calls=[TEST_SCENARIOS]),
         integration=ScriptedLLMProvider("integration", calls=integration_calls or []),
         docs=ScriptedLLMProvider("docs", files={README: README_REPLY}),
     )
@@ -183,7 +193,7 @@ def test_readme_is_written_after_integration_from_the_repaired_files(workspace, 
 def test_every_agent_calls_its_provider_with_its_own_model(workspace):
     from dataclasses import replace
     agents = ("requirements", "architecture", "planner", "database", "backend",
-              "frontend", "integration", "docs")
+              "frontend", "test", "integration", "docs")
     providers = scripted_providers(
         backend_replies={
             **BACKEND_REPLIES,

@@ -21,6 +21,7 @@ from graph.nodes import (
     make_database_node,
     make_backend_node,
     make_frontend_node,
+    make_test_node,
     make_integration_node,
     make_docs_node,
     make_finalize_node,
@@ -43,6 +44,7 @@ class AgentProviders:
     database: BaseLLMProvider | str
     backend: BaseLLMProvider | str
     frontend: BaseLLMProvider | str
+    test: BaseLLMProvider | str
     integration: BaseLLMProvider | str
     docs: BaseLLMProvider | str
     models: dict[str, str] = field(default_factory=dict)
@@ -51,7 +53,7 @@ class AgentProviders:
     def from_settings(cls) -> "AgentProviders":
         """Each agent's own provider and model, as settings resolve them (LLM per agent)."""
         agents = ("requirements", "architecture", "planner", "database",
-                  "backend", "frontend", "integration", "docs")
+                  "backend", "frontend", "test", "integration", "docs")
         llms = {agent: settings.agent_llm(agent) for agent in agents}
         return cls(
             **{agent: llm.provider for agent, llm in llms.items()},
@@ -96,6 +98,7 @@ def build_graph(
     workflow.add_node("database", make_database_node(providers.database, workspace, providers.model_for("database")))
     workflow.add_node("backend", make_backend_node(providers.backend, workspace, providers.model_for("backend")))
     workflow.add_node("frontend", make_frontend_node(providers.frontend, workspace, providers.model_for("frontend")))
+    workflow.add_node("test", make_test_node(providers.test, workspace, providers.model_for("test")))
     workflow.add_node("integration", make_integration_node(providers.integration, workspace, providers.model_for("integration")))
     workflow.add_node("docs", make_docs_node(providers.docs, workspace, providers.model_for("docs")))
     workflow.add_node("finalize", make_finalize_node(workspace))
@@ -123,6 +126,8 @@ def build_graph(
     workflow.add_edge("planner", "backend")
     workflow.add_edge("planner", "frontend")
     workflow.add_edge("planner", "database")
+    # The Test agent writes Acceptance scenarios alongside the Coding agents.
+    workflow.add_edge("planner", "test")
 
     # Engineering agents converge into the integration node (static checks),
     # which hands off to docs (writes the README from the final, repaired files),
@@ -130,6 +135,7 @@ def build_graph(
     workflow.add_edge("backend", "integration")
     workflow.add_edge("frontend", "integration")
     workflow.add_edge("database", "integration")
+    workflow.add_edge("test", "integration")
 
     workflow.add_edge("integration", "docs")
     workflow.add_edge("docs", "finalize")
