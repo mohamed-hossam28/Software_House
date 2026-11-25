@@ -739,7 +739,8 @@ class CodingAgent(BaseAgent):
             return filepath in (getattr(ps.generated_code, self.profile.agent) or {})
         task = next((t for t in ps.tasks.tasks if t.id == fm.task_id), None)
         ctx = self._context(fm, task, ps)
-        return self.code_request(ps, filepath, _build_request(self.profile, [ctx]), lock)
+        request = _build_request(self.profile, [ctx]) + _importers_section(filepath, ps.generated_code.all_files())
+        return self.code_request(ps, filepath, request, lock)
 
     @staticmethod
     def _context(fm: FileManifest, task: Task | None, ps: ProjectState) -> FileContext:
@@ -817,3 +818,56 @@ class CodingAgent(BaseAgent):
         with lock:
             ps.record_written(self.profile.agent, filepath, written, classes, functions)
         logger.info("[%s] ✓ %s", self.name, filepath)
+
+
+#: Cap per importer shown in a regeneration request, so one huge file cannot crowd the prompt.
+_IMPORTER_CHARS = 12000
+
+
+def _imports_module(code: str, from_file: str, module: str) -> bool:
+    """True when Python *code* (in *from_file*) imports dotted *module* or a name from it."""
+    import ast
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return False
+    package = dotted_import(from_file).split(".")[:-1]
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            if any(a.name == module or a.name.startswith(module + ".") for a in node.names):
+                return True
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:
+                anchor = package[: len(package) - (node.level - 1)] if node.level > 1 else package
+                target = ".".join(anchor + (node.module.split(".") if node.module else []))
+            else:
+                target = node.module or ""
+            if target == module or any(f"{target}.{a.name}" == module for a in node.names):
+                return True
+    return False
+
+
+def _importers_section(filepath: str, files: dict[str, str]) -> str:
+    """
+    Request section listing the written files that already use *filepath*, so a
+    regenerated file matches how they call it (names, fields, signatures)
+    instead of drifting from them. Empty when nothing uses it.
+    """
+    target = workspace_path(filepath)
+    if target.endswith(".py"):
+        module = dotted_import(target)
+        users = {p: c for p, c in files.items()
+                 if p != target and p.endswith(".py") and _imports_module(c, p, module)}
+    else:
+        name = os.path.basename(target)
+        users = {p: c for p, c in files.items() if p != target and name in c}
+    if not users:
+        return ""
+    parts = [
+        "\n\n## Existing files that already use this file\n"
+        "They are written and will not change. The file you write MUST provide every name, field "
+        "and signature they use, exactly as they use it.\n"
+    ]
+    for path, code in sorted(users.items()):
+        parts.append(f"\n### {path}\n```\n{code[:_IMPORTER_CHARS]}\n```\n")
+    return "".join(parts)

@@ -532,6 +532,30 @@ class TestRepairPromptAndTargets:
         # regenerated content landed in the owning bucket
         assert ps.generated_code.database[path] == "class TodoItem:\n    name: str"
 
+    def test_regeneration_request_shows_files_that_use_the_missing_file(self, workspace):
+        # The router was written against an earlier, refused schemas.py: the
+        # regenerated file must see how the router uses it, or fields drift.
+        router = "output/backend/routers/todos.py"
+        router_code = (
+            "from schemas import TodoCreate\n\n\n"
+            "def create(payload: TodoCreate):\n    return payload.completed\n"
+        )
+        ps = make_state(files={router: router_code})
+        add_manifest(ps, router, exports=["create"], written=True)
+        add_manifest(ps, "output/backend/schemas.py", exports=["TodoCreate"], written=True)
+        add_manifest(ps, "output/backend/unrelated.py", exports=["x"], written=True)
+        provider = FakeRepairProvider([
+            json.dumps({"code": "class TodoCreate:\n    title: str\n    completed: bool\n"}),
+            json.dumps({"code": "x = 1\n"}),
+        ])
+        IntegrationAgent(provider=provider, retries=1, workspace=workspace).run(ps)
+
+        # missing files regenerate in Code Manifest order: schemas.py, then unrelated.py
+        schemas_request, unrelated_request = (u for _, u in provider.prompts[:2])
+        assert f"### {router}" in schemas_request
+        assert "payload.completed" in schemas_request
+        assert "Existing files that already use this file" not in unrelated_request
+
 
 class TestPersistenceRepair:
     """In-memory/bypass findings flow through the same repair loop (ticket #15)."""
