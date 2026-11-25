@@ -822,6 +822,120 @@ class TestFalsePositiveRepairReply:
         assert "dismissed: 1" in format_static_checks_summary(ps)
 
 
+class TestDismissalIdentity:
+    """A dismissal covers exactly the findings it names, not look-alikes."""
+
+    REASON = "TodoItem is re-exported at runtime; the checker cannot see it"
+    PATH = "output/backend/api/todo.py"
+    TWIN_IMPORTS = "from db.models import TodoItem\nx = 1\nfrom db.models import TodoItem\n"
+
+    def _twin_state(self) -> ProjectState:
+        return make_state(files={
+            self.PATH: self.TWIN_IMPORTS,
+            "output/backend/db/models.py": "class User:\n    pass\n",
+        })
+
+    def test_all_errors_dismissed_passes_and_run_completes(self, workspace):
+        from core.state import ProjectStatus, final_status
+
+        ps = make_import_state()
+        path, _ = BAD_IMPORT
+        provider = FakeRepairProvider([false_positive_reply(path, {1: self.REASON})])
+
+        diff = IntegrationAgent(provider=provider, retries=1, workspace=workspace).run(ps)
+
+        verdict = diff["static_checks"]["verdict"]
+        assert verdict == StaticVerdict.PASS.value
+        assert final_status(verdict) == ProjectStatus.COMPLETED
+
+    def test_same_message_on_another_line_stays_open(self, workspace):
+        ps = self._twin_state()
+        provider = FakeRepairProvider([
+            false_positive_reply(self.PATH, {1: self.REASON}),
+            json.dumps({"filepath": self.PATH}),
+        ])
+
+        diff = IntegrationAgent(provider=provider, retries=1, workspace=workspace).run(ps)
+
+        checks = diff["static_checks"]
+        assert provider.calls == 2, "the undismissed twin is retried"
+        assert checks["verdict"] == StaticVerdict.FAILED.value
+        assert [d["finding"]["line"] for d in checks["dismissed"]] == [1]
+        open_lines = [f["line"] for f in checks["findings"] if f["severity"] == "error"]
+        assert open_lines == [3]
+
+    def test_rewritten_file_dismisses_at_most_as_many_as_were_dismissed(self, workspace):
+        ps = self._twin_state()
+        moved = "x = 1\nfrom db.models import TodoItem\nfrom db.models import TodoItem\n"
+        provider = FakeRepairProvider([
+            false_positive_reply(self.PATH, {1: self.REASON}, code=moved),
+            json.dumps({"filepath": self.PATH}),
+        ])
+
+        diff = IntegrationAgent(provider=provider, retries=1, workspace=workspace).run(ps)
+
+        checks = diff["static_checks"]
+        assert provider.calls == 2
+        assert checks["verdict"] == StaticVerdict.FAILED.value
+        assert len(checks["dismissed"]) == 1
+        errors = [f for f in checks["findings"] if f["severity"] == "error"]
+        assert len(errors) == 1, "one of the two look-alike findings stays open"
+
+    def test_dismissal_only_reply_consumes_a_round_and_retries_the_rest(self, workspace):
+        path = self.PATH
+        ps = make_state(files={
+            path: "from db.models import TodoItem\nfrom db.models import BoardItem\n",
+            "output/backend/db/models.py": "class User:\n    pass\n",
+        })
+        provider = FakeRepairProvider([
+            false_positive_reply(path, {1: self.REASON}),
+            repair_reply(path, "from db.models import TodoItem\nfrom db.models import User\n"),
+        ])
+
+        diff = IntegrationAgent(provider=provider, retries=1, workspace=workspace).run(ps)
+
+        checks = diff["static_checks"]
+        assert provider.calls == 2
+        assert checks["rounds"] == 2
+        retry_findings = provider.prompts[1][1].split("## Findings")[1]
+        assert "BoardItem" in retry_findings
+        assert "'TodoItem'" not in retry_findings, "the dismissed finding is not retried"
+        assert checks["verdict"] == StaticVerdict.REPAIRED.value
+        assert checks["repaired_files"] == [path]
+        assert not any(f["severity"] == "error" for f in checks["findings"])
+
+    def test_dismissal_of_a_finding_the_rewrite_removed_is_dropped(self, workspace):
+        path = self.PATH
+        ps = make_state(files={
+            path: "from db.models import TodoItem\nfrom db.models import BoardItem\n",
+            "output/backend/db/models.py": "class User:\n    pass\n",
+        })
+        provider = FakeRepairProvider([
+            false_positive_reply(path, {1: self.REASON}, code="from db.models import User\n"),
+        ])
+
+        diff = IntegrationAgent(provider=provider, retries=1, workspace=workspace).run(ps)
+
+        checks = diff["static_checks"]
+        assert checks["verdict"] == StaticVerdict.REPAIRED.value
+        assert checks["dismissed"] == [], "the rewrite removed the finding; nothing was dismissed"
+
+    def test_whole_file_false_positive_logs_a_warning(self, workspace, caplog):
+        ps = self._twin_state()
+        provider = FakeRepairProvider([
+            json.dumps({"filepath": self.PATH, "false_positive": True, "reason": self.REASON})
+        ])
+
+        with caplog.at_level("WARNING", logger="agents.integration"):
+            diff = IntegrationAgent(provider=provider, retries=1, workspace=workspace).run(ps)
+
+        assert len(diff["static_checks"]["dismissed"]) == 2
+        assert any(
+            r.levelname == "WARNING" and self.PATH in r.getMessage() and "every finding" in r.getMessage()
+            for r in caplog.records
+        )
+
+
 class TestRepairPromptBans:
     def test_repair_prompt_offers_false_positive_and_bans_workarounds(self, workspace):
         ps = make_import_state()

@@ -53,6 +53,7 @@ returns only the changed fields as a diff dict.
 """
 import logging
 import os
+from collections import Counter
 from typing import Any, Callable, NamedTuple
 
 from agents.base import BaseAgent
@@ -119,6 +120,7 @@ class RepairOutcome(NamedTuple):
     repaired: list[str]                           # rewritten files left with no error finding
     survivors: dict[str, list[StaticFinding]]     # file -> its remaining error findings
     dismissed: list[DismissedFinding]             # findings declared false positives
+    rewritten: set[str]                           # files whose code a repair rewrote
 
 
 class RepairRound(NamedTuple):
@@ -128,12 +130,55 @@ class RepairRound(NamedTuple):
 
 
 def _finding_key(finding: StaticFinding) -> tuple[str, str, str]:
-    """A finding's identity across re-checks: its line shifts when the file is rewritten."""
+    """A finding's identity across a rewrite of its file: its line may shift."""
     return (finding.file, finding.check, finding.message)
 
 
-def _is_dismissed(finding: StaticFinding, dismissed: list[DismissedFinding]) -> bool:
-    return _finding_key(finding) in {_finding_key(d.finding) for d in dismissed}
+def _match_key(finding: StaticFinding, rewritten: set[str]) -> tuple:
+    """A finding's identity for matching dismissals.
+
+    While its file is unchanged the line is part of the identity, so a
+    dismissal never covers a look-alike on another line. Once the file was
+    rewritten lines shift, so the line is dropped.
+    """
+    if finding.file in rewritten:
+        return _finding_key(finding)
+    return (*_finding_key(finding), finding.line)
+
+
+def _undismissed(
+    findings: list[StaticFinding],
+    dismissed: list[DismissedFinding],
+    rewritten: set[str],
+) -> list[StaticFinding]:
+    """*findings* minus the error findings *dismissed* covers.
+
+    Each dismissal covers at most one finding, so a rewritten file never has
+    more findings dismissed than were declared false positives.
+    """
+    budget = Counter(_match_key(d.finding, rewritten) for d in dismissed)
+    kept: list[StaticFinding] = []
+    for f in findings:
+        key = _match_key(f, rewritten)
+        if f.severity == FindingSeverity.ERROR and budget[key] > 0:
+            budget[key] -= 1
+        else:
+            kept.append(f)
+    return kept
+
+
+def _still_reported(
+    dismissals: list[DismissedFinding], findings: list[StaticFinding]
+) -> list[DismissedFinding]:
+    """The *dismissals* whose finding a re-check of the rewritten file still reports."""
+    available = Counter(_finding_key(f) for f in findings)
+    kept: list[DismissedFinding] = []
+    for d in dismissals:
+        key = _finding_key(d.finding)
+        if available[key] > 0:
+            available[key] -= 1
+            kept.append(d)
+    return kept
 
 
 def _false_positives(data: dict, file_errors: list[StaticFinding]) -> list[DismissedFinding]:
@@ -145,8 +190,15 @@ def _false_positives(data: dict, file_errors: list[StaticFinding]) -> list[Dismi
     """
     if data.get("false_positive") is True:
         reason = str(data.get("reason", "") or "").strip()
-        return [DismissedFinding(finding=f, reason=reason) for f in file_errors] if reason else []
+        if not reason or not file_errors:
+            return []
+        logger.warning(
+            "[IntegrationAgent] %s: whole-file false_positive dismisses every finding (%d): %s",
+            file_errors[0].file, len(file_errors), reason,
+        )
+        return [DismissedFinding(finding=f, reason=reason) for f in file_errors]
     dismissed: list[DismissedFinding] = []
+    seen: set[int] = set()
     entries = data.get("false_positives")
     for entry in entries if isinstance(entries, list) else []:
         if not isinstance(entry, dict):
@@ -156,7 +208,8 @@ def _false_positives(data: dict, file_errors: list[StaticFinding]) -> list[Dismi
             index = int(entry.get("finding")) - 1
         except (TypeError, ValueError):
             continue
-        if reason and 0 <= index < len(file_errors) and not _is_dismissed(file_errors[index], dismissed):
+        if reason and 0 <= index < len(file_errors) and index not in seen:
+            seen.add(index)
             dismissed.append(DismissedFinding(finding=file_errors[index], reason=reason))
     return dismissed
 
@@ -278,10 +331,7 @@ class IntegrationAgent(BaseAgent):
                     message=f"Final static checks failed: {exc}",
                 ))
             # A dismissed finding is a false positive, not an open error.
-            final_findings = [
-                f for f in final_findings
-                if not (f.severity == FindingSeverity.ERROR and _is_dismissed(f, dismissed))
-            ]
+            final_findings = _undismissed(final_findings, dismissed, outcome.rewritten)
 
             final_error_files = {
                 f.file
@@ -296,7 +346,7 @@ class IntegrationAgent(BaseAgent):
 
             if any(f.severity == FindingSeverity.ERROR for f in final_findings):
                 verdict = StaticVerdict.FAILED
-            elif repaired_files or not all(_is_dismissed(f, dismissed) for f in errors):
+            elif repaired_files or _undismissed(errors, dismissed, outcome.rewritten):
                 verdict = StaticVerdict.REPAIRED
             else:
                 verdict = StaticVerdict.PASS        # every error was a false positive
@@ -423,6 +473,7 @@ class IntegrationAgent(BaseAgent):
         repaired: list[str] = []
         survivors: dict[str, list[StaticFinding]] = {}
         dismissed: list[DismissedFinding] = []
+        rewritten_files: set[str] = set()
         for finding in errors:
             if not finding.file:
                 survivors.setdefault("", []).append(finding)
@@ -438,7 +489,9 @@ class IntegrationAgent(BaseAgent):
                 rewritten = False
                 for _ in range(MAX_REPAIR_ROUNDS):
                     rounds += 1
-                    attempt = self._repair_round(ps, files, filepath, file_errors, refuse, dismissed)
+                    attempt = self._repair_round(
+                        ps, files, filepath, file_errors, refuse, dismissed, rewritten_files
+                    )
                     rewritten = rewritten or attempt.rewritten
                     file_errors = [f for f in attempt.remaining if not unrepairable(f)]
                     if not file_errors:
@@ -448,7 +501,7 @@ class IntegrationAgent(BaseAgent):
                 if file_errors:
                     survivors[filepath] = file_errors
 
-        return RepairOutcome(rounds, repaired, survivors, dismissed)
+        return RepairOutcome(rounds, repaired, survivors, dismissed, rewritten_files)
 
     def _repair_round(
         self,
@@ -458,13 +511,16 @@ class IntegrationAgent(BaseAgent):
         file_errors: list[StaticFinding],
         refuse: Callable[[str, dict], None],
         dismissed: list[DismissedFinding],
+        rewritten: set[str],
     ) -> RepairRound:
         """One repair attempt for *filepath*: prompt → LLM → dismiss false
         positives → safe-write → re-check.
 
         Findings the reply declares false positives (with a reason) are added
         to *dismissed* and leave the file's open findings; a reply that only
-        dismisses changes no code. A failed attempt (LLM error, unusable reply,
+        dismisses changes no code. When the reply also rewrites the code, a
+        dismissal is kept only if the re-check still reports its finding.
+        *rewritten* collects the files whose code a repair wrote. A failed attempt (LLM error, unusable reply,
         refused write) returns the file's other findings unchanged: the attempt
         consumed a round, and the file keeps its remaining allowance.
         """
@@ -491,43 +547,54 @@ class IntegrationAgent(BaseAgent):
             logger.error("[IntegrationAgent] repair reply for %s is not a JSON object", filepath)
             return RepairRound(file_errors, False)
 
-        for dismissal in _false_positives(data, file_errors):
-            logger.info(
-                "[IntegrationAgent] %s: [%s] dismissed as a false positive: %s",
-                filepath, dismissal.finding.check, dismissal.reason,
-            )
-            dismissed.append(dismissal)
-        open_errors = [f for f in file_errors if not _is_dismissed(f, dismissed)]
+        declared = _false_positives(data, file_errors)
+
+        def record(dismissals: list[DismissedFinding]) -> None:
+            for dismissal in dismissals:
+                logger.info(
+                    "[IntegrationAgent] %s: [%s] dismissed as a false positive: %s",
+                    filepath, dismissal.finding.check, dismissal.reason,
+                )
+                dismissed.append(dismissal)
+
+        def unchanged() -> RepairRound:
+            # The code was not rewritten, so the dismissals stand as declared.
+            record(declared)
+            return RepairRound(_undismissed(file_errors, dismissed, rewritten), False)
 
         code = str(data.get("code", "") or "").strip()
         if not code:
-            if open_errors:
+            attempt = unchanged()
+            if attempt.remaining:
                 logger.warning("[IntegrationAgent] repair reply for %s has no code", filepath)
-            return RepairRound(open_errors, False)
+            return attempt
 
         try:
             written = self.workspace.write(filepath, code, on_corrupt=refuse)
         except Exception as exc:
             logger.error("[IntegrationAgent] repair write failed for %s: %s", filepath, exc)
-            return RepairRound(open_errors, False)
+            return unchanged()
         if written is None:
             logger.warning("[IntegrationAgent] repair write refused (corrupt) for %s", filepath)
-            return RepairRound(open_errors, False)
+            return unchanged()
 
         ps.record_repaired(filepath, written)
         files[filepath] = written
+        rewritten.add(filepath)
 
         try:
             rechecked = run_all_checks(files, ps.code_manifest, ps.architecture)
         except Exception as exc:
             logger.error("[IntegrationAgent] re-check crashed for %s: %s", filepath, exc)
-            return RepairRound(open_errors, True)   # keep the pre-repair findings as survivors
-        return RepairRound([
+            # The rewrite cannot be verified: keep the pre-repair findings as
+            # survivors and drop the dismissals declared against the old code.
+            return RepairRound(_undismissed(file_errors, dismissed, rewritten), True)
+        file_rechecked = [
             f for f in rechecked
-            if f.file == filepath
-            and f.severity == FindingSeverity.ERROR
-            and not _is_dismissed(f, dismissed)
-        ], True)
+            if f.file == filepath and f.severity == FindingSeverity.ERROR
+        ]
+        record(_still_reported(declared, file_rechecked))
+        return RepairRound(_undismissed(file_rechecked, dismissed, rewritten), True)
 
     # ── Repair prompt ──────────────────────────────────────────────────
 
