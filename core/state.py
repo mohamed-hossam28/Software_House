@@ -847,6 +847,43 @@ class StaticChecks(BaseModel):
     dismissed:      list[DismissedFinding] = Field(default_factory=list)  # false positives, not repaired
  
  
+class RuntimeVerdict(str, Enum):
+    """Outcome of Runtime verification. SKIPPED carries its reason in RuntimeResult.skip_reason."""
+    PASSED   = "passed"
+    REPAIRED = "repaired"
+    FAILED   = "failed"
+    SKIPPED  = "skipped"
+
+
+class SmokeCheckStatus(str, Enum):
+    PASSED  = "passed"
+    FAILED  = "failed"
+    SKIPPED = "skipped"
+
+
+class SmokeCheckResult(BaseModel):
+    """One Smoke check's result: a deterministic, LLM-free check against the running app."""
+    check:   str = ""                                               # e.g. "health"
+    status:  SmokeCheckStatus = SmokeCheckStatus.PASSED
+    message: str = ""                                               # what was seen, or why it was skipped
+    log:     str = ""                                               # the app's recent log, on failure
+
+
+class RuntimeResult(BaseModel):
+    """Accumulated result of Runtime verification.
+
+    The default is a skip, so a run (or a finalize call) that never reached
+    Runtime verification counts as neither a pass nor a failure.
+    """
+    verdict:           RuntimeVerdict = RuntimeVerdict.SKIPPED
+    skip_reason:       str = "Runtime verification did not run"
+    smoke_checks:      list[SmokeCheckResult] = Field(default_factory=list)
+    scenario_results:  list[dict[str, Any]] = Field(default_factory=list)   # Acceptance scenario results (later)
+    repaired_files:    list[str] = Field(default_factory=list)              # runtime repairs (later)
+    dropped_scenarios: list[dict[str, Any]] = Field(default_factory=list)   # scenarios dropped after 2 fixes (later)
+    coverage:          dict[str, Any] = Field(default_factory=dict)         # by requirement and route (later)
+
+
 class PerformanceMetrics(BaseModel):
     total_tokens_used: int = 0
     total_llm_calls: int = 0
@@ -892,6 +929,7 @@ class ProjectState(BaseModel):
     code_manifest:   Annotated[CodeManifest, CODE_MANIFEST_POLICY.merge] = Field(default_factory=CodeManifest)   # ← file-level contracts
     generated_code:  Annotated[CodeMap, GENERATED_CODE_POLICY.merge] = Field(default_factory=CodeMap)
     static_checks:   StaticChecks  = Field(default_factory=StaticChecks)
+    runtime:         RuntimeResult = Field(default_factory=RuntimeResult)  # Runtime verification
     # path -> why the safe-write guard refused its last write; cleared once written
     write_refusals:  Annotated[dict[str, str], WRITE_REFUSALS_POLICY.merge] = Field(default_factory=dict)
 

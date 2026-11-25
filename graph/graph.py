@@ -25,9 +25,11 @@ from graph.nodes import (
     make_integration_node,
     make_docs_node,
     make_finalize_node,
+    make_runtime_node,
 )
 from graph.edges import route_after_requirements
 from providers.llm.base import BaseLLMProvider
+from core.runtime import AppRunner
 
 
 @dataclass(frozen=True)
@@ -76,13 +78,16 @@ def build_graph(
     providers: AgentProviders | None = None,
     workspace: Workspace | None = None,
     checkpointer=None,
+    app_runner: AppRunner | None = None,
 ):
     """
     Build and compile the pipeline graph.
 
     Every node closes over its agent's provider and the *workspace* generated
     files are written under. Defaults: the providers chosen by settings, the
-    real project directory, and an in-memory checkpointer.
+    real project directory, and an in-memory checkpointer. *app_runner* is the
+    app runner Runtime verification starts the generated app with; default: the
+    production runner for RUNTIME_VERIFICATION.
     """
     providers = providers or AgentProviders.from_settings()
     workspace = workspace or Workspace()
@@ -100,6 +105,7 @@ def build_graph(
     workflow.add_node("frontend", make_frontend_node(providers.frontend, workspace, providers.model_for("frontend")))
     workflow.add_node("test", make_test_node(providers.test, workspace, providers.model_for("test")))
     workflow.add_node("integration", make_integration_node(providers.integration, workspace, providers.model_for("integration")))
+    workflow.add_node("runtime", make_runtime_node(workspace, app_runner))
     workflow.add_node("docs", make_docs_node(providers.docs, workspace, providers.model_for("docs")))
     workflow.add_node("finalize", make_finalize_node(workspace))
 
@@ -137,7 +143,10 @@ def build_graph(
     workflow.add_edge("database", "integration")
     workflow.add_edge("test", "integration")
 
-    workflow.add_edge("integration", "docs")
+    # Runtime verification runs the app between Integration and Docs, so the
+    # README documents code that has actually run.
+    workflow.add_edge("integration", "runtime")
+    workflow.add_edge("runtime", "docs")
     workflow.add_edge("docs", "finalize")
 
     workflow.add_edge("finalize", END)

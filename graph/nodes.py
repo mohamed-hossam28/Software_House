@@ -3,7 +3,7 @@ import os
 import sys
 import json
 from threading import Lock
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 # Force workspace root on sys.path
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -27,6 +27,9 @@ from core.state import ProjectState, ProjectStatus, diff_state, final_status
 from core.config import default_model_for, settings
 from core.workspace import Workspace
 from providers.llm.base import BaseLLMProvider
+
+if TYPE_CHECKING:
+    from core.runtime import AppRunner
 
 logger = logging.getLogger(__name__)
 
@@ -301,6 +304,41 @@ def make_docs_node(
     return _make_coding_node(DocsAgent, provider, model, settings.be_max_tokens, workspace)
 
 
+def make_runtime_node(
+    workspace: Workspace,
+    runner: "AppRunner | None" = None,
+    mode: str | None = None,
+    startup_timeout: float | None = None,
+) -> Callable[[dict], dict]:
+    """
+    Runtime verification node: starts the generated app through *runner*
+    (default: the production app runner for RUNTIME_VERIFICATION), runs the
+    Smoke checks against it and records the runtime result in state.runtime.
+    The runner is always stopped. Never fails the run.
+    """
+    from core.runtime import default_app_runner, verify_runtime
+
+    mode = mode or settings.runtime_verification
+    startup_timeout = settings.runtime_startup_timeout if startup_timeout is None else startup_timeout
+
+    def runtime_node(state: dict) -> dict:
+        logger.info("[GraphNode] Running Runtime verification (mode=%s)...", mode)
+        ps = _state_from_dict(state)
+        before = ps.model_copy(deep=True)
+        ps.runtime = verify_runtime(
+            ps, workspace, runner or default_app_runner(), mode=mode, startup_timeout=startup_timeout,
+        )
+        verdict = ps.runtime.verdict.value
+        if verdict == "failed":
+            failures = [c for c in ps.runtime.smoke_checks if c.status.value == "failed"]
+            ps.log_error("runtime", "; ".join(f"{c.check}: {c.message}" for c in failures))
+        logger.info("[GraphNode] Runtime verdict: %s%s", verdict,
+                    f" ({ps.runtime.skip_reason})" if verdict == "skipped" else "")
+        return diff_state(before, ps)
+
+    return runtime_node
+
+
 def make_finalize_node(workspace: Workspace) -> Callable[[dict], dict]:
     """
     Finalize node: sets the final status (completed or completed_with_failures,
@@ -308,17 +346,20 @@ def make_finalize_node(workspace: Workspace) -> Callable[[dict], dict]:
     complete static-check findings report next to the generated project in
     *workspace*. Never fails the run.
     """
-    from agents.utils import write_run_summary, write_static_checks_report
+    from agents.utils import write_run_summary, write_runtime_report, write_static_checks_report
 
     def finalize_node(state: dict) -> dict:
         logger.info("[GraphNode] Finalizing — writing run summary...")
         ps = _state_from_dict(state)
-        # No Runtime verification yet: its half of the status is "skipped".
-        ps.status = final_status(ps.static_checks.verdict, runtime_verdict="skipped")
+        ps.status = final_status(ps.static_checks.verdict, runtime_verdict=ps.runtime.verdict)
 
         report_path = write_static_checks_report(ps, workspace)
-        path = write_run_summary(ps, static_report_path=report_path, workspace=workspace)
+        runtime_report_path = write_runtime_report(ps, workspace)
+        path = write_run_summary(
+            ps, static_report_path=report_path, workspace=workspace, runtime_report_path=runtime_report_path,
+        )
         logger.info("[GraphNode] Static findings report written: %s", report_path or "(skipped)")
+        logger.info("[GraphNode] Runtime report written: %s", runtime_report_path or "(skipped)")
         logger.info("[GraphNode] Run summary written: %s", path or "(skipped)")
         return {"status": ps.status.value}
 

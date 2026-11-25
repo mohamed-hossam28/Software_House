@@ -121,7 +121,7 @@ def test_graph_runs_end_to_end_on_scripted_fakes_inside_the_temporary_workspace(
     visited, final = run_pipeline(graph, state)
 
     assert "human" not in visited
-    assert visited[-3:] == ["integration", "docs", "finalize"]
+    assert visited[-4:] == ["integration", "runtime", "docs", "finalize"]
     assert {"requirements", "architecture", "planner", "database", "backend",
             "frontend"} <= set(visited)
     assert not [e for e in final.errors if "scripted fake" in e["message"]], final.errors
@@ -176,7 +176,7 @@ def test_readme_is_written_after_integration_from_the_repaired_files(workspace, 
 
     visited, final = run_pipeline(graph, state)
 
-    assert visited[-3:] == ["integration", "docs", "finalize"]
+    assert visited[-4:] == ["integration", "runtime", "docs", "finalize"]
     assert len(providers.integration.requests) == 1, "Integration must have repaired the routes"
     [request] = providers.docs.requests
     assert request.files == [README]
@@ -260,7 +260,7 @@ def test_a_run_whose_static_verdict_is_failed_ends_completed_with_failures(works
     assert final.static_checks.verdict == StaticVerdict.FAILED
     assert final.status == ProjectStatus.COMPLETED_WITH_FAILURES
     # Docs and finalize still run after a failed static verdict.
-    assert visited[-3:] == ["integration", "docs", "finalize"]
+    assert visited[-4:] == ["integration", "runtime", "docs", "finalize"]
     assert [r.files for r in providers.docs.requests] == [[README]]
     summary = json.loads((tmp_path / "output" / "run_summary.json").read_text(encoding="utf-8"))
     assert summary["status"] == "completed_with_failures"

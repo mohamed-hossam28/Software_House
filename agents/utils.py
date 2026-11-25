@@ -73,6 +73,73 @@ def format_static_checks_summary(state: Any) -> str:
     )
 
 
+def runtime_snapshot(state: Any) -> dict[str, Any]:
+    """Canonical serializable snapshot of the Runtime verification result for reports."""
+    runtime = getattr(state, "runtime", None)
+
+    def enum_str(value: Any) -> str:
+        return getattr(value, "value", str(value or "")) or ""
+
+    smoke_checks = [
+        {
+            "check": getattr(check, "check", ""),
+            "status": enum_str(getattr(check, "status", "")),
+            "message": getattr(check, "message", ""),
+            "log": getattr(check, "log", ""),
+        }
+        for check in (getattr(runtime, "smoke_checks", None) or [])
+    ]
+    verdict = enum_str(getattr(runtime, "verdict", "")) or "skipped"
+    return {
+        "verdict": verdict,
+        "skip_reason": (getattr(runtime, "skip_reason", "") or "") if verdict == "skipped" else "",
+        "smoke_checks_passed": sum(1 for c in smoke_checks if c["status"] == "passed"),
+        "smoke_checks_failed": sum(1 for c in smoke_checks if c["status"] == "failed"),
+        "smoke_checks": smoke_checks,
+        "scenario_results": list(getattr(runtime, "scenario_results", None) or []),
+        "repaired_files": list(dict.fromkeys(getattr(runtime, "repaired_files", None) or [])),  # each file once
+        "dropped_scenarios": list(getattr(runtime, "dropped_scenarios", None) or []),
+        "coverage": dict(getattr(runtime, "coverage", None) or {}),
+    }
+
+
+def format_runtime_summary(state: Any) -> str:
+    """One-line Runtime verification verdict, with the skip reason or Smoke check counts."""
+    runtime = runtime_snapshot(state)
+    if runtime["verdict"] == "skipped":
+        return f"Runtime verdict: skipped ({runtime['skip_reason']})"
+    return (
+        f"Runtime verdict: {runtime['verdict']} "
+        f"(smoke checks passed: {runtime['smoke_checks_passed']}, "
+        f"failed: {runtime['smoke_checks_failed']})"
+    )
+
+
+def write_runtime_report(state: Any, workspace: Workspace | None = None) -> str:
+    """Write the Runtime verification result to `output/runtime_report.json` in *workspace*."""
+    try:
+        import json
+        from datetime import datetime, timezone
+
+        report = {
+            "project_id": getattr(state, "project_id", ""),
+            "project_name": getattr(state, "project_name", ""),
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            **runtime_snapshot(state),
+        }
+
+        rel = "output/runtime_report.json"   # workspace-relative, forward slashes on every OS
+        abs_path = (workspace or Workspace()).abs_path(rel)
+        os.makedirs(os.path.dirname(abs_path), exist_ok=True)
+        with open(abs_path, "w", encoding="utf-8") as fh:
+            json.dump(report, fh, indent=2)
+        return rel
+    except Exception as exc:  # pragma: no cover — reporting must never break a run
+        import logging
+        logging.getLogger(__name__).warning("write_runtime_report failed: %s", exc)
+        return ""
+
+
 def write_static_checks_report(state: Any, workspace: Workspace | None = None) -> str:
     """Write every final static finding to `output/static_checks_report.json` in *workspace*."""
     try:
@@ -112,7 +179,8 @@ def write_static_checks_report(state: Any, workspace: Workspace | None = None) -
 
 
 def write_run_summary(
-    state: Any, static_report_path: str = "", workspace: Workspace | None = None
+    state: Any, static_report_path: str = "", workspace: Workspace | None = None,
+    runtime_report_path: str = "",
 ) -> str:
     """
     Persist a run summary next to the generated project (`output/run_summary.json`)
@@ -147,6 +215,10 @@ def write_run_summary(
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "status": getattr(state, "status", ""),
             "static_checks": {**checks, "report_path": static_report_path},
+            "runtime_verification": {
+                key: value for key, value in runtime_snapshot(state).items()
+                if key in ("verdict", "skip_reason", "smoke_checks_passed", "smoke_checks_failed")
+            } | {"report_path": runtime_report_path},
             "files": files,
             "errors": [
                 {"agent": e.get("agent", ""), "message": e.get("message", ""), "ts": str(e.get("ts", ""))}

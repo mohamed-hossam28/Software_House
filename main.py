@@ -82,7 +82,7 @@ def run_pipeline(prompt: str, project_name: str = "MySoftwareProject", max_round
     configure_run_logging()
     # Import project modules only after the tee is active so dependency/provider
     # warnings emitted during import are preserved in output/logs.txt.
-    from agents.utils import format_static_checks_summary
+    from agents.utils import format_runtime_summary, format_static_checks_summary
     from core.config import Settings
     from core.state import ProjectState
     from graph.graph import graph
@@ -182,6 +182,7 @@ def run_pipeline(prompt: str, project_name: str = "MySoftwareProject", max_round
     print(f"Total Tokens Used   : {current_state.metrics.total_tokens_used}")
     print(f"Errors Logged       : {len(current_state.errors)}")
     print(format_static_checks_summary(current_state))
+    print(format_runtime_summary(current_state))
     print("=" * 60 + "\n")
 
 
