@@ -65,7 +65,7 @@ def test_all_scenarios_pass_so_the_verdict_is_passed_and_the_run_completes(works
 
 def test_a_failed_scenario_fails_the_verdict_with_its_failure_record_in_the_report(workspace, tmp_path):
     wrong = {"name": "create on list", "requirement": "FR-001",
-             "steps": [{"call": "GET /api/todos", "expect": {"status": 201, "fields": {"items": ["milk"]}}}]}
+             "steps": [{"call": "GET /api/todos", "expect": {"status": 200, "fields": {"items": ["milk"]}}}]}
     runner = FakeAppRunner()
 
     _, final = run(workspace, providers_with_scenarios(LIST_TODOS, wrong), runner, "scenarios-fail")
@@ -80,7 +80,7 @@ def test_a_failed_scenario_fails_the_verdict_with_its_failure_record_in_the_repo
     assert failure["scenario"]["name"] == "create on list"
     assert failure["step"] == 1
     assert failure["request"] == {"method": "GET", "path": "/api/todos", "body": None}
-    assert failure["expected"] == {"status": 201, "fields": {"items": ["milk"]}}
+    assert failure["expected"] == {"status": 200, "fields": {"items": ["milk"]}}
     assert failure["actual"]["status"] == 200 and failure["actual"]["body"] == {"items": []}
     assert "Application startup complete." in failure["log"]
 
