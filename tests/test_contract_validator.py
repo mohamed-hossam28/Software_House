@@ -55,7 +55,7 @@ def test_an_unknown_path_is_flagged_as_an_unknown_route():
 
 
 def test_a_known_path_with_an_unknown_method_is_flagged_as_an_unknown_route():
-    [violation] = validate_scenario(scenario(step("PUT /todos/{todo_id}")), CONTRACTS)
+    [violation] = validate_scenario(scenario(step("PUT /todos/1")), CONTRACTS)
 
     assert violation.kind == "unknown_route"
     assert "PATCH" in violation.message and "DELETE" in violation.message
@@ -120,3 +120,66 @@ def test_a_steps_call_is_normalised_to_method_and_path():
 
     assert sc.steps[0].call == "PATCH /todos/{todo_id}"
     assert (sc.steps[0].method, sc.steps[0].path) == ("PATCH", "/todos/{todo_id}")
+
+
+AUTH_CONTRACTS = CONTRACTS + [
+    APIContract(method="POST", path="/login", auth_required=False, request_body={"username": "str"},
+                response_body={"token": "str"}),
+    APIContract(method="GET", path="/me", response_body={"username": "str"}),
+]
+
+
+def test_a_path_placeholder_no_earlier_step_saves_is_flagged():
+    sc = scenario(
+        step("PATCH /todos/{todo_id}", 200, {"completed": True}),
+        step("POST /todos", 201, save={"todo_id": "id"}),
+    )
+
+    [violation] = validate_scenario(sc, CONTRACTS)
+
+    assert (violation.kind, violation.step) == ("unsaved_placeholder", 1)
+    assert "{todo_id}" in violation.message
+
+
+def test_a_step_may_send_headers_and_their_placeholders_must_be_saved_earlier():
+    good = scenario(
+        step("POST /login", 200, body={"username": "ann"}, save={"token": "token"}),
+        step("GET /me", 200, {"username": "ann"}, headers={"Authorization": "Bearer {token}"}),
+    )
+    bad = scenario(step("GET /me", 200, headers={"Authorization": "Bearer {token}"}))
+
+    assert good.steps[1].headers == {"Authorization": "Bearer {token}"}
+    assert validate_scenario(good, AUTH_CONTRACTS) == []
+    [violation] = validate_scenario(bad, AUTH_CONTRACTS)
+    assert violation.kind == "unsaved_placeholder"
+    assert "{token}" in violation.message
+
+
+def test_a_requirement_id_that_is_not_a_known_requirement_is_flagged():
+    sc = scenario(step("GET /todos"))
+
+    [violation] = validate_scenario(sc, CONTRACTS, requirement_ids=["FR-002", "NFR-001"])
+
+    assert violation.kind == "unknown_requirement"
+    assert "FR-001" in violation.message
+    assert validate_scenario(sc, CONTRACTS, requirement_ids=["FR-001"]) == []
+    assert validate_scenario(sc, CONTRACTS) == []   # no ids given: not checked
+
+
+def test_a_success_status_other_than_the_contracts_success_status_is_flagged():
+    [violation] = validate_scenario(scenario(step("POST /todos", 200, body={"title": "milk"})), CONTRACTS)
+
+    assert violation.kind == "wrong_success_status"
+    assert "201" in violation.message
+
+
+def test_an_error_status_the_contract_entry_does_not_list_is_flagged():
+    [violation] = validate_scenario(scenario(step("PATCH /todos/999999", 409)), CONTRACTS)
+
+    assert violation.kind == "undeclared_error_status"
+    assert "409" in violation.message and "404" in violation.message
+
+
+def test_a_validation_error_and_errors_of_an_entry_listing_none_are_always_allowed():
+    assert validate_scenario(scenario(step("PATCH /todos/999999", 422)), CONTRACTS) == []
+    assert validate_scenario(scenario(step("GET /todos/count", 500)), CONTRACTS) == []
