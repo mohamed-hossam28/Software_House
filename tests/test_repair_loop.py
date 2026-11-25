@@ -650,6 +650,19 @@ class TestMissingFileRecovery:
         # the refusal is cleared once written
         assert ps.write_refusals == {}
 
+    def test_a_file_regenerated_then_repaired_is_listed_once(self, workspace):
+        ps = self._state()
+        provider = FakeRepairProvider([
+            self.coding_reply("from db.missing import Thing\n\n\n" + self.GOOD),  # regenerated, bad import
+            repair_reply(self.MODELS, self.GOOD),
+        ])
+        diff = IntegrationAgent(provider=provider, retries=1, workspace=workspace).run(ps)
+
+        checks = diff["static_checks"]
+        assert provider.calls == 2
+        assert checks["verdict"] == StaticVerdict.REPAIRED.value
+        assert checks["repaired_files"] == [self.MODELS]
+
     def test_file_refused_twice_fails_naming_file_and_owner(self, workspace):
         ps = self._state()
         provider = FakeRepairProvider([

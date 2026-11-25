@@ -14,9 +14,11 @@ from agents.utils import format_static_checks_summary
 from core.state import (
     FileManifest,
     ProjectState,
+    ProjectStatus,
     StaticChecks,
     StaticFinding,
     StaticVerdict,
+    final_status,
 )
 from graph.nodes import make_finalize_node
 from providers.llm.scripted import ScriptedLLMProvider
@@ -55,7 +57,7 @@ def test_finalize_writes_summary_and_complete_findings_report(workspace, tmp_pat
         repaired_files=["output/backend/main.py"],
     )
 
-    assert make_finalize_node(workspace)(state.model_dump(mode="json")) == {}
+    assert make_finalize_node(workspace)(state.model_dump(mode="json")) == {"status": "completed"}
 
     summary_path = tmp_path / "output" / "run_summary.json"
     report_path = tmp_path / "output" / "static_checks_report.json"
@@ -331,3 +333,53 @@ def test_in_memory_backend_is_caught_by_the_integration_checks(workspace):
     flagged = {f.file for f in findings if f.check == "in_memory_state"}
     assert "output/backend/app/services/todo.py" in flagged
     assert "output/backend/db/session.py" not in flagged
+
+
+@pytest.mark.parametrize(
+    "static_verdict, runtime_verdict, expected",
+    [
+        ("pass", "passed", ProjectStatus.COMPLETED),
+        ("pass", "repaired", ProjectStatus.COMPLETED),
+        ("pass", "skipped", ProjectStatus.COMPLETED),
+        ("repaired", "passed", ProjectStatus.COMPLETED),
+        ("repaired", "repaired", ProjectStatus.COMPLETED),
+        ("repaired", "skipped", ProjectStatus.COMPLETED),
+        ("pass", "failed", ProjectStatus.COMPLETED_WITH_FAILURES),
+        ("repaired", "failed", ProjectStatus.COMPLETED_WITH_FAILURES),
+        ("failed", "passed", ProjectStatus.COMPLETED_WITH_FAILURES),
+        ("failed", "skipped", ProjectStatus.COMPLETED_WITH_FAILURES),
+        ("not_run", "skipped", ProjectStatus.COMPLETED_WITH_FAILURES),
+    ],
+)
+def test_final_status_derives_from_static_and_runtime_verdicts(static_verdict, runtime_verdict, expected):
+    """A skipped runtime half counts as neither a pass nor a failure."""
+    assert final_status(StaticVerdict(static_verdict), runtime_verdict) == expected
+
+
+def test_final_status_treats_a_missing_runtime_verdict_as_skipped():
+    assert final_status(StaticVerdict.PASS) == ProjectStatus.COMPLETED
+    assert final_status(StaticVerdict.FAILED) == ProjectStatus.COMPLETED_WITH_FAILURES
+
+
+def test_reports_list_each_repaired_file_once(workspace, tmp_path):
+    state = ProjectState(project_id="dedupe", project_name="TodoApp")
+    state.static_checks = StaticChecks(
+        verdict=StaticVerdict.REPAIRED,
+        rounds=3,
+        repaired_files=[
+            "output/backend/main.py",
+            "output/backend/app/models/todo.py",
+            "output/backend/main.py",
+        ],
+    )
+
+    make_finalize_node(workspace)(state.model_dump(mode="json"))
+
+    expected = ["output/backend/main.py", "output/backend/app/models/todo.py"]
+    summary = json.loads((tmp_path / "output" / "run_summary.json").read_text(encoding="utf-8"))
+    report = json.loads((tmp_path / "output" / "static_checks_report.json").read_text(encoding="utf-8"))
+    assert summary["static_checks"]["repaired_files"] == expected
+    assert summary["static_checks"]["repaired_count"] == 2
+    assert report["repaired_files"] == expected
+    assert report["counts"]["repaired_files"] == 2
+    assert "repaired files: 2" in format_static_checks_summary(state)

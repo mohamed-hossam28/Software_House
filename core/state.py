@@ -264,6 +264,7 @@ class ProjectStatus(str, Enum):
     RUNNING      = "running"
     AWAITING_HUMAN = "awaiting_human"
     COMPLETED    = "completed"
+    COMPLETED_WITH_FAILURES = "completed_with_failures"
     FAILED       = "failed"
   
 
@@ -776,6 +777,26 @@ class StaticVerdict(str, Enum):
     PASS     = "pass"
     REPAIRED = "repaired"
     FAILED   = "failed"
+
+
+#: Runtime verification verdicts that count as a pass for the final status.
+#: "skipped" counts as neither a pass nor a failure: it leaves the status to
+#: the static verdict alone.
+_RUNTIME_OK = {"passed", "repaired", "skipped"}
+
+
+def final_status(static_verdict: StaticVerdict | str, runtime_verdict: str = "skipped") -> ProjectStatus:
+    """The run's final status, derived from the static and runtime verdicts.
+
+    COMPLETED when the static verdict is pass or repaired and the runtime
+    verdict is passed, repaired or skipped; COMPLETED_WITH_FAILURES otherwise.
+    Until Runtime verification exists, the runtime verdict is "skipped".
+    """
+    static = getattr(static_verdict, "value", static_verdict)
+    runtime = getattr(runtime_verdict, "value", runtime_verdict)
+    if static in (StaticVerdict.PASS.value, StaticVerdict.REPAIRED.value) and runtime in _RUNTIME_OK:
+        return ProjectStatus.COMPLETED
+    return ProjectStatus.COMPLETED_WITH_FAILURES
 
 
 class StaticChecks(BaseModel):

@@ -230,6 +230,8 @@ class IntegrationAgent(BaseAgent):
             f for f in final_findings if f.severity == FindingSeverity.WARN
         ]
 
+        # A file regenerated and then repaired is still one repaired file.
+        repaired_files = list(dict.fromkeys(repaired_files))
         ps.static_checks = StaticChecks(
             verdict=verdict,
             findings=final_findings,

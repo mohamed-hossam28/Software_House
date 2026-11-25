@@ -8,7 +8,7 @@ import sys
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from core.state import ProjectState
+from core.state import ProjectState, ProjectStatus, StaticVerdict
 from core.workspace import PROJECT_DIR, layer_root
 from graph.graph import AgentProviders, build_graph
 from providers.llm.scripted import ScriptedLLMProvider
@@ -196,3 +196,55 @@ def test_every_agent_calls_its_provider_with_its_own_model(workspace):
         requests = getattr(providers, agent).requests
         assert requests, agent
         assert {r.model for r in requests} == {f"{agent}-model"}, agent
+
+
+def test_a_run_whose_static_verdict_is_pass_ends_completed(workspace, tmp_path):
+    graph = build_graph(scripted_providers(), workspace)
+    state = ProjectState(project_id="graph-status-pass", project_name="TodoGraph")
+    state.requirements.raw_prompt = "Build a todo app that stores todos in SQLite."
+
+    _, final = run_pipeline(graph, state)
+
+    assert final.static_checks.verdict == StaticVerdict.PASS
+    assert final.status == ProjectStatus.COMPLETED
+    summary = json.loads((tmp_path / "output" / "run_summary.json").read_text(encoding="utf-8"))
+    assert summary["status"] == "completed"
+
+
+def test_a_run_whose_static_verdict_is_repaired_ends_completed(workspace, tmp_path):
+    providers = scripted_providers(
+        backend_replies={**BACKEND_REPLIES, ROUTES: {**STUB_REPLIES["backend"], "code": BROKEN_ROUTES}},
+        integration_calls=[json.dumps({"filepath": ROUTES, "code": REPAIRED_ROUTES})],
+    )
+    graph = build_graph(providers, workspace)
+    state = ProjectState(project_id="graph-status-repaired", project_name="TodoGraph")
+    state.requirements.raw_prompt = "Build a todo app that stores todos in SQLite."
+
+    _, final = run_pipeline(graph, state)
+
+    assert final.static_checks.verdict == StaticVerdict.REPAIRED
+    assert final.status == ProjectStatus.COMPLETED
+    summary = json.loads((tmp_path / "output" / "run_summary.json").read_text(encoding="utf-8"))
+    assert summary["status"] == "completed"
+    assert summary["static_checks"]["repaired_files"] == [ROUTES]
+
+
+def test_a_run_whose_static_verdict_is_failed_ends_completed_with_failures(workspace, tmp_path):
+    still_broken = json.dumps({"filepath": ROUTES, "code": BROKEN_ROUTES})
+    providers = scripted_providers(
+        backend_replies={**BACKEND_REPLIES, ROUTES: {**STUB_REPLIES["backend"], "code": BROKEN_ROUTES}},
+        integration_calls=[still_broken, still_broken],
+    )
+    graph = build_graph(providers, workspace)
+    state = ProjectState(project_id="graph-status-failed", project_name="TodoGraph")
+    state.requirements.raw_prompt = "Build a todo app that stores todos in SQLite."
+
+    visited, final = run_pipeline(graph, state)
+
+    assert final.static_checks.verdict == StaticVerdict.FAILED
+    assert final.status == ProjectStatus.COMPLETED_WITH_FAILURES
+    # Docs and finalize still run after a failed static verdict.
+    assert visited[-3:] == ["integration", "docs", "finalize"]
+    assert [r.files for r in providers.docs.requests] == [[README]]
+    summary = json.loads((tmp_path / "output" / "run_summary.json").read_text(encoding="utf-8"))
+    assert summary["status"] == "completed_with_failures"
