@@ -151,3 +151,103 @@ class TestRepairOwnership:
     def test_run_without_a_frontend_is_not_checked(self):
         manifest = make_manifest("output/backend/main.py", agent="backend")
         assert coverage({"output/backend/main.py": "x = 1\n"}, manifest) == []
+
+
+BASE_CONST_JS = """
+const API_BASE = '/api';
+async function loadTodos() { return (await fetch(`${API_BASE}/todos`)).json(); }
+async function addTodo(title) {
+  return fetch(`${API_BASE}/todos`, {method: 'POST', body: JSON.stringify({title})});
+}
+async function toggleTodo(id, completed) {
+  return fetch(API_BASE + '/todos/' + id, {method: 'PATCH', body: JSON.stringify({completed})});
+}
+"""
+
+
+class TestBaseUrlCalls:
+    def test_base_const_template_and_concatenation_cover_full_paths(self):
+        assert coverage({APP_JS: BASE_CONST_JS}) == []
+
+    def test_url_const_covers_route(self):
+        js = (
+            "const URL = '/api/todos';\n"
+            "fetch(URL); fetch(URL, {method: 'POST'});\n"
+            "function t(id) { return fetch(`${URL}/${id}`, {method: 'PATCH'}); }\n"
+        )
+        assert coverage({APP_JS: js}) == []
+
+    def test_request_helper_prefixing_base_const_covers_route(self):
+        js = """
+        const API_BASE = '/api';
+        async function request(path, options = {}) {
+          return fetch(`${API_BASE}${path}`, options);
+        }
+        request('/todos');
+        request('/todos', {method: 'POST'});
+        function t(id) { return request(`/todos/${id}`, {method: 'PATCH'}); }
+        """
+        assert coverage({APP_JS: js}) == []
+
+    def test_unresolved_base_prefix_covers_by_path_suffix(self):
+        js = (
+            "fetch(`${window.API_BASE}/todos`);\n"
+            "fetch(window.API_BASE + '/todos', {method: 'POST'});\n"
+            "function t(id) { return fetch(window.API_BASE + '/todos/' + id, {method: 'PATCH'}); }\n"
+        )
+        assert coverage({APP_JS: js}) == []
+
+    def test_suffix_fallback_still_requires_same_method(self):
+        js = "fetch(`${window.API_BASE}/todos`);\n"
+        findings = coverage({APP_JS: js})
+        assert sorted(f.message.split(",")[0] for f in findings) == [
+            "Frontend never calls PATCH /api/todos/{id}",
+            "Frontend never calls POST /api/todos",
+        ]
+
+    def test_suffix_fallback_needs_a_literal_segment(self):
+        # `${base}/${id}` is only a slot: it must not cover /api/todos/{id}.
+        js = (
+            "fetch(`${window.API_BASE}/todos`);\n"
+            "fetch(`${window.API_BASE}/todos`, {method: 'POST'});\n"
+            "function t(id) { return fetch(`${window.API_BASE}/${id}`, {method: 'PATCH'}); }\n"
+        )
+        findings = coverage({APP_JS: js})
+        assert len(findings) == 1 and "PATCH /api/todos/{id}" in findings[0].message
+
+
+class TestTargetSelection:
+    def test_keywords_match_whole_words_only(self):
+        manifest = make_manifest(APP_JS)
+        rapid = "output/frontend/rapid.js"
+        manifest.files[rapid] = FileManifest(
+            agent="frontend", task_id="t-r", filepath=rapid,
+            purpose="Capital-letter rapid keyboard shortcuts",
+        )
+        findings = coverage({APP_JS: GET_ONLY_JS, rapid: "const k = 1;"}, manifest)
+        assert findings and all(f.file == APP_JS for f in findings)
+
+    def test_api_word_in_camel_case_file_name_is_a_target(self):
+        manifest = make_manifest(APP_JS)
+        client = "output/frontend/todoApi.js"
+        manifest.files[client] = FileManifest(
+            agent="frontend", task_id="t-c", filepath=client, purpose="Todo helpers",
+        )
+        findings = coverage({APP_JS: GET_ONLY_JS, client: "const k = 1;"}, manifest)
+        assert findings and all(f.file == client for f in findings)
+
+    def test_message_points_at_script_owning_the_ui_handler(self):
+        findings = coverage({APP_JS: GET_ONLY_JS})
+        assert findings and all("UI handler" in f.message for f in findings)
+
+    def test_planned_frontend_without_script_targets_index_html(self):
+        css, html = "output/frontend/a.css", "output/frontend/index.html"
+        manifest = make_manifest(css, html)
+        findings = coverage({css: "", html: "<html></html>"}, manifest)
+        assert len(findings) == 3 and all(f.file == html for f in findings)
+
+    def test_planned_frontend_without_script_or_html_targets_first_planned_file(self):
+        css, other = "output/frontend/a.css", "output/frontend/b.css"
+        manifest = make_manifest(other, css)
+        findings = coverage({css: "", other: ""}, manifest)
+        assert len(findings) == 3 and all(f.file == css for f in findings)

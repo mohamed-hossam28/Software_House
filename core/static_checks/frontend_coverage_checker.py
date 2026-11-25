@@ -7,8 +7,11 @@ checkbox with no PATCH) passes every other static check, so this check matches
 each `used_by_frontend` contract against the frontend's HTTP calls — fetch,
 axios and calls through a request helper, as extracted by
 core.static_checks.js_checker — by method and path shape (parameter slots
-match any value). A contract with no matching call is an ERROR finding naming
-its method and path.
+match any value). Top-level string constants are resolved
+(`${API_BASE}/todos` with `const API_BASE = '/api'` is /api/todos); a call
+whose leading base URL could not be resolved covers a contract whose path ends
+with the call's path, method still required to match. A contract with no
+matching call is an ERROR finding naming its method and path.
 
 Each finding is attributed to the manifest-planned frontend file that should
 make the call, so Integration's repair-by-owner path hands it to the frontend
@@ -21,11 +24,12 @@ Calls whose URL cannot be resolved statically are not seen, so a route the
 frontend reaches only through such a call is reported; Integration's repair
 step can dismiss that as a false positive.
 """
+import re
 from typing import Any
 
 from core.state import FindingSeverity, StaticFinding, owner_layer
-from core.static_checks.http_paths import normalize_path, path_shape, shapes_match
-from core.static_checks.js_checker import FrontendCall, extract_frontend_calls
+from core.static_checks.http_paths import normalize_path, path_shape
+from core.static_checks.js_checker import FrontendCall, call_served, extract_frontend_calls
 
 _JS_SUFFIXES = (".js", ".mjs")
 
@@ -57,7 +61,9 @@ def check_frontend_coverage(
             message=(
                 f"Frontend never calls {method} {path}, a contract route marked "
                 f"used_by_frontend (no fetch/axios/request-helper call matches "
-                f"method and path); add the call the UI needs"
+                f"method and path); add the call the UI needs. It may belong in the "
+                f"script that owns the UI handler for it (form submit, checkbox, "
+                f"button) rather than the file this finding names"
             ),
         ))
     return findings
@@ -77,13 +83,9 @@ def _required_contracts(architecture: Any) -> list[tuple[str, str]]:
 
 
 def _called(method: str, path: str, calls: list[FrontendCall]) -> bool:
-    """True when any call uses *method* on a path reading that matches *path*."""
-    shape = path_shape(normalize_path(path))
-    return any(
-        call.method == method and shapes_match(path_shape(candidate), shape)
-        for call in calls
-        for candidate in call.candidates
-    )
+    """True when any call uses *method* on a path reading that reaches *path*."""
+    index = {path_shape(normalize_path(path)): frozenset({method})}
+    return any(call_served(call, index) for call in calls)
 
 
 def _planned_frontend_files(manifest: Any) -> list[tuple[str, Any]]:
@@ -95,27 +97,38 @@ def _planned_frontend_files(manifest: Any) -> list[tuple[str, Any]]:
     ]
 
 
+_PURPOSE_WORDS = frozenset({"api", "fetch", "fetches", "request", "requests", "http", "https"})
+
+
+def _words(text: str) -> set[str]:
+    """Lowercase words of *text*, split on non-alphanumerics and camelCase."""
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text)
+    return {word for word in re.split(r"[^a-z0-9]+", spaced.lower()) if word}
+
+
 def _call_file_target(planned: list[tuple[str, Any]]) -> str:
     """The planned frontend file that should make HTTP calls; "" when none is planned.
 
     Priority: a script whose purpose names an API client / fetch / request
-    role, then one whose path names api, then an app/main/index entry script,
-    then any planned script, then any planned frontend file. First sorted
-    match wins, so the target is deterministic.
+    role, then one whose file name has the word api, then an app/main/index
+    entry script, then any planned script, then a planned HTML page, then any
+    planned frontend file. Words match whole (camelCase split), so "rapid" is
+    not "api". First sorted match wins, so the target is deterministic.
     """
-    purpose_hit = path_hit = entry_hit = script_hit = ""
+    purpose_hit = path_hit = entry_hit = script_hit = html_hit = ""
     for filepath, fm in planned:
+        if filepath.lower().endswith((".html", ".htm")):
+            html_hit = html_hit or filepath
         if not filepath.endswith(_JS_SUFFIXES):
             continue
-        purpose = str(getattr(fm, "purpose", "") or "").lower()
-        norm = filepath.replace("\\", "/").lower()
-        name = norm.rsplit("/", 1)[-1]
-        if not purpose_hit and any(w in purpose for w in ("api", "fetch", "request", "http")):
+        purpose = str(getattr(fm, "purpose", "") or "")
+        stem = filepath.replace("\\", "/").rsplit("/", 1)[-1].rsplit(".", 1)[0]
+        if not purpose_hit and _words(purpose) & _PURPOSE_WORDS:
             purpose_hit = filepath
-        if not path_hit and "api" in norm.rsplit("/", 1)[-1]:
+        if not path_hit and "api" in _words(stem):
             path_hit = filepath
-        if not entry_hit and name.rsplit(".", 1)[0] in ("app", "main", "index"):
+        if not entry_hit and stem.lower() in ("app", "main", "index"):
             entry_hit = filepath
         script_hit = script_hit or filepath
     any_hit = planned[0][0] if planned else ""
-    return purpose_hit or path_hit or entry_hit or script_hit or any_hit
+    return purpose_hit or path_hit or entry_hit or script_hit or html_hit or any_hit
