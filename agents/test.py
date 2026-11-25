@@ -31,6 +31,7 @@ from core.acceptance import (
     MAX_SCENARIO_FIXES,
     AcceptanceScenario,
     DroppedScenario,
+    NotTestableRequirement,
     TestAgentOutput,
     render_violations,
     validate_scenario,
@@ -46,6 +47,8 @@ ACCEPTANCE_TESTS_DIR = "output/acceptance-tests"
 SCENARIOS_FILE = f"{ACCEPTANCE_TESTS_DIR}/scenarios.json"
 NOT_TESTABLE_FILE = f"{ACCEPTANCE_TESTS_DIR}/not_testable_by_api.json"
 DROPPED_FILE = f"{ACCEPTANCE_TESTS_DIR}/dropped_scenarios.json"
+#: Written only when the Test agent produced no reply at all: why.
+ERROR_FILE = f"{ACCEPTANCE_TESTS_DIR}/error.json"
 
 T = TypeVar("T")
 
@@ -66,6 +69,8 @@ Rules:
 - "call" is "METHOD /path", with METHOD and path exactly as an API contract entry has them.
   A {{name}} path segment is a value saved by an earlier step of the same scenario.
 - "body" is the JSON request body (omit it when the call sends none).
+- "headers" (optional) maps a request header to its value; a value may hold {{name}} saved
+  values, e.g. {{"Authorization": "Bearer {{token}}"}}.
 - "expect.status" is the exact status: the entry's success_status on success, or one of its
   error statuses for an error case.
 - "expect.fields" is a subset of the response's fields with their expected values. On a
@@ -76,6 +81,11 @@ Rules:
 - Cover every contract route and every contract error case. There is no cap on the number of scenarios.
 - A requirement that cannot be tested over HTTP (e.g. how the page looks) goes in
   "not_testable_by_api" with a reason, instead of a scenario.
+- Authentication: a scenario calling a route with "auth_required": true first gets credentials
+  through the contract's own register/login routes, "save"s the token from the response, and
+  sends it on each authenticated call, e.g. "headers": {{"Authorization": "Bearer {{token}}"}}.
+  If the contract offers no way to authenticate, put the affected requirements in
+  "not_testable_by_api" with that reason instead.
 """
 
 
@@ -125,12 +135,46 @@ def scenario_json(scenario: AcceptanceScenario) -> dict[str, Any]:
     return scenario.model_dump(mode="json", exclude_defaults=True)
 
 
+def _entries(data: dict[str, Any], key: str) -> list[Any]:
+    value = data.get(key) or []
+    return value if isinstance(value, list) else [value]
+
+
 def parse_test_reply(raw: str) -> TestAgentOutput:
-    """The Test agent's reply in the agreed shape. Raises ValueError when it is malformed."""
+    """
+    The Test agent's reply in the agreed shape, parsed leniently: each scenario and
+    each not_testable_by_api entry is validated on its own; valid ones are kept,
+    and a malformed scenario is recorded as dropped (its parse error, 0 fixes).
+    Raises ValueError when the reply is not a JSON object, or when it has entries
+    and none of them is valid.
+    """
     try:
-        return TestAgentOutput.model_validate(BaseAgent.extract_json(raw))
+        data = BaseAgent.extract_json(raw)
     except Exception as exc:
         raise ValueError(f"malformed Test agent reply: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"malformed Test agent reply: not a JSON object, got {type(data).__name__}")
+
+    output = TestAgentOutput()
+    invalid = 0
+    for item in _entries(data, "scenarios"):
+        try:
+            output.scenarios.append(AcceptanceScenario.model_validate(item))
+        except Exception as exc:
+            invalid += 1
+            output.dropped.append(DroppedScenario(
+                scenario=item, reason=f"not in the agreed scenario shape: {exc}", fixes=0,
+            ))
+    for item in _entries(data, "not_testable_by_api"):
+        try:
+            output.not_testable_by_api.append(NotTestableRequirement.model_validate(item))
+        except Exception as exc:
+            invalid += 1
+            logger.warning("not_testable_by_api entry %r ignored: %s", item, exc)
+    if invalid and not (output.scenarios or output.not_testable_by_api):
+        reasons = "; ".join(d.reason for d in output.dropped) or "no valid not_testable_by_api entry"
+        raise ValueError(f"malformed Test agent reply: nothing in it is valid ({reasons})")
+    return output
 
 
 def parse_scenario_reply(raw: str) -> AcceptanceScenario:
@@ -141,21 +185,29 @@ def parse_scenario_reply(raw: str) -> AcceptanceScenario:
         raise ValueError(f"malformed fixed scenario: {exc}") from exc
 
 
-def write_acceptance_tests(ps: ProjectState, workspace: Workspace | None = None) -> str:
+def _dropped_json(dropped: DroppedScenario) -> dict[str, Any]:
+    scenario = dropped.scenario
+    raw = scenario_json(scenario) if isinstance(scenario, AcceptanceScenario) else scenario
+    return {**dropped.model_dump(mode="json", exclude={"scenario"}), "scenario": raw}
+
+
+def write_acceptance_tests(
+    ps: ProjectState, workspace: Workspace | None = None, error: str | None = None,
+) -> str:
     """
     Write the scenarios, the not_testable_by_api requirements and the dropped
-    scenarios to the acceptance-tests folder in *workspace*'s output.
+    scenarios to the acceptance-tests folder in *workspace*'s output, plus an
+    error note when *error* is given (the Test agent produced nothing).
     Returns the folder's workspace path, or "" when writing failed. Never raises.
     """
     workspace = workspace or Workspace()
-    files = {
+    files: dict[str, Any] = {
         SCENARIOS_FILE: [scenario_json(s) for s in ps.acceptance_scenarios],
         NOT_TESTABLE_FILE: [n.model_dump(mode="json") for n in ps.not_testable_by_api],
-        DROPPED_FILE: [
-            {**d.model_dump(mode="json", exclude={"scenario"}), "scenario": scenario_json(d.scenario)}
-            for d in ps.dropped_scenarios
-        ],
+        DROPPED_FILE: [_dropped_json(d) for d in ps.dropped_scenarios],
     }
+    if error:
+        files[ERROR_FILE] = {"error": error}
     try:
         for rel, data in files.items():
             abs_path = workspace.abs_path(rel)
@@ -193,12 +245,10 @@ class TestAgent(BaseAgent):
         """
         The fix entry point: *scenario* and why it failed (a contract-validator
         violation, or a failure record plus triage's reason) in, the fixed
-        scenario out. Raises ValueError when the reply is malformed.
+        scenario out. A malformed reply is asked again, like the main call;
+        raises ValueError when it is still malformed after every retry.
         """
-        raw = self._call_with_system(
-            self.system_prompt, build_fix_request(ps, scenario, failure), agent_name=self.name, state=ps,
-        )
-        return parse_scenario_reply(raw)
+        return self._ask(ps, build_fix_request(ps, scenario, failure), parse_scenario_reply)
 
     def validated(
         self, ps: ProjectState, scenario: AcceptanceScenario,
@@ -206,20 +256,24 @@ class TestAgent(BaseAgent):
         """
         *scenario* checked by the contract validator and fixed until it passes, at
         most MAX_SCENARIO_FIXES times. Returns the valid scenario and None, or the
-        last version and its DroppedScenario when it is still invalid.
+        last version and its DroppedScenario when it is still invalid. A fix
+        cannot change the scenario's name or requirement: both are kept.
         """
         contracts = ps.architecture.api_contracts
-        violations = validate_scenario(scenario, contracts)
+        known_ids = list(requirement_ids(ps.requirements)) or None   # no requirements: nothing to check
+        violations = validate_scenario(scenario, contracts, known_ids)
+        name, requirement = scenario.name, scenario.requirement
         fixes = 0
         while violations and fixes < MAX_SCENARIO_FIXES:
             fixes += 1
             failure = render_violations(violations)
             try:
-                scenario = self.fix_scenario(ps, scenario, failure)
+                fixed = self.fix_scenario(ps, scenario, failure)
             except Exception as exc:
-                logger.warning("[%s] fix %d of '%s' failed: %s", self.name, fixes, scenario.name, exc)
+                logger.warning("[%s] fix %d of '%s' failed: %s", self.name, fixes, name, exc)
                 continue
-            violations = validate_scenario(scenario, contracts)
+            scenario = fixed.model_copy(update={"name": name, "requirement": requirement})
+            violations = validate_scenario(scenario, contracts, known_ids)
         if not violations:
             return scenario, None
         reason = render_violations(violations)
@@ -232,10 +286,11 @@ class TestAgent(BaseAgent):
         except Exception as exc:
             logger.error("[%s] no Acceptance scenarios: %s", self.name, exc)
             ps.log_error(self.name, f"no Acceptance scenarios: {exc}")
+            write_acceptance_tests(ps, self.workspace, error=f"no Acceptance scenarios: {exc}")
             return
 
         accepted: list[AcceptanceScenario] = []
-        dropped: list[DroppedScenario] = []
+        dropped: list[DroppedScenario] = list(output.dropped)
         for scenario in output.scenarios:
             scenario, drop = self.validated(ps, scenario)
             if drop is None:

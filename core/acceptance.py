@@ -9,8 +9,9 @@ One home for:
     requirements a scenario cannot test over HTTP (`NotTestableRequirement`)
     and the scenarios dropped after too many fixes (`DroppedScenario`);
   - the contract validator (`validate_scenario`): deterministic, it checks that
-    every step's method and path match an API contract entry and that every
-    expected field exists in that entry's response.
+    every step's method and path match an API contract entry, that its expected
+    status and fields fit that entry, that every `{name}` placeholder was saved
+    by an earlier step, and that the scenario's requirement id is known.
 
 Agreed scenario shape:
 
@@ -19,12 +20,13 @@ Agreed scenario shape:
                 "expect": {"status": 200, "fields": {"completed": true}},
                 "save": {"todo_id": "id"}}]}
 
-A `{name}` segment in a step's path is a value saved by an earlier step.
+A `{name}` segment in a step's path, or in a header value (e.g.
+`{"Authorization": "Bearer {token}"}`), is a value saved by an earlier step.
 """
 from __future__ import annotations
 
 import re
-from typing import Any, Iterable, Literal, Optional
+from typing import Any, Iterable, Literal, Optional, Union
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -36,6 +38,10 @@ MAX_SCENARIO_FIXES = 2
 
 _CALL_RE = re.compile(rf"^({'|'.join(HTTP_METHODS)}) (/\S*)$")
 _PARAM_RE = re.compile(r"^\{[^{}/]+\}$")
+_PLACEHOLDER_RE = re.compile(r"\{([^{}/]+)\}")
+
+#: An error status every route may answer with: the framework's request validation error (FastAPI).
+VALIDATION_ERROR_STATUS = 422
 
 
 class StepExpectation(BaseModel):
@@ -48,6 +54,7 @@ class ScenarioStep(BaseModel):
     """One HTTP call of a scenario: what it sends, what must come back, what it saves."""
     call: str                                              # "METHOD /path", e.g. "PATCH /todos/{todo_id}"
     body: Any = None                                       # JSON request body; None sends none
+    headers: dict[str, str] = Field(default_factory=dict)  # request headers; values may hold {saved_name}
     expect: StepExpectation
     save: dict[str, str] = Field(default_factory=dict)     # saved name -> response field
 
@@ -89,8 +96,11 @@ class NotTestableRequirement(BaseModel):
 
 
 class DroppedScenario(BaseModel):
-    """A scenario still wrong after MAX_SCENARIO_FIXES fixes: dropped, with why."""
-    scenario: AcceptanceScenario
+    """
+    A scenario dropped, with why: still wrong after MAX_SCENARIO_FIXES fixes, or
+    not in the agreed shape at all (then `scenario` is the raw reply and fixes is 0).
+    """
+    scenario: Union[AcceptanceScenario, Any] = Field(union_mode="left_to_right")
     reason: str = ""
     fixes: int = 0
 
@@ -101,14 +111,19 @@ class TestAgentOutput(BaseModel):
 
     scenarios: list[AcceptanceScenario] = Field(default_factory=list)
     not_testable_by_api: list[NotTestableRequirement] = Field(default_factory=list)
+    #: Scenarios of the reply not in the agreed shape, dropped with their parse error.
+    dropped: list[DroppedScenario] = Field(default_factory=list)
 
 
 # ── Contract validator ──────────────────────────────────────────────────────
 
 class ScenarioViolation(BaseModel):
     """One way a scenario step disagrees with the API contract."""
-    step: int                                               # 1-based step number
-    kind: Literal["unknown_route", "unknown_field"]
+    step: int                                               # 1-based step number; 0: the whole scenario
+    kind: Literal[
+        "unknown_route", "unknown_field", "unsaved_placeholder", "unknown_requirement",
+        "wrong_success_status", "undeclared_error_status",
+    ]
     message: str
 
 
@@ -154,11 +169,22 @@ def _field_root(field: str) -> str:
     return re.split(r"[.\[]", field, maxsplit=1)[0]
 
 
-def validate_scenario(scenario: AcceptanceScenario, contracts: Iterable[Any]) -> list[ScenarioViolation]:
+def validate_scenario(
+    scenario: AcceptanceScenario,
+    contracts: Iterable[Any],
+    requirement_ids: Optional[Iterable[str]] = None,
+) -> list[ScenarioViolation]:
     """
     The contract validator: every way *scenario* disagrees with the API *contracts*.
 
+    - unknown_requirement (step 0): the scenario's requirement is not one of
+      *requirement_ids* (not checked when no ids are given);
+    - unsaved_placeholder: a `{name}` in the step's path or header values that no
+      earlier step saves;
     - unknown_route: no contract entry has the step's method and path;
+    - wrong_success_status: a 2xx expected status other than the entry's success_status;
+    - undeclared_error_status: a 4xx/5xx expected status the entry's errors do not
+      list (only checked when the entry lists errors; 422 is always allowed);
     - unknown_field: a step expecting a success (2xx) status expects a field that
       is not in the matched entry's response. Fields of an error response are not
       checked: the contract describes only the success response.
@@ -167,7 +193,29 @@ def validate_scenario(scenario: AcceptanceScenario, contracts: Iterable[Any]) ->
     """
     contracts = list(contracts)
     violations: list[ScenarioViolation] = []
+    if requirement_ids is not None:
+        known_ids = set(requirement_ids)
+        if scenario.requirement not in known_ids:
+            violations.append(ScenarioViolation(
+                step=0, kind="unknown_requirement",
+                message=(
+                    f"the scenario covers requirement '{scenario.requirement}', which is not a known "
+                    f"requirement id (known: {', '.join(sorted(known_ids)) or 'none'})"
+                ),
+            ))
+    saved: set[str] = set()
     for number, step in enumerate(scenario.steps, start=1):
+        used = _PLACEHOLDER_RE.findall(step.path)
+        for value in step.headers.values():
+            used += _PLACEHOLDER_RE.findall(value)
+        for name in dict.fromkeys(used):
+            if name not in saved:
+                violations.append(ScenarioViolation(
+                    step=number, kind="unsaved_placeholder",
+                    message=f"step {number} (`{step.call}`) uses {{{name}}}, which no earlier step saves",
+                ))
+        saved.update(step.save)
+
         contract = match_contract(step.method, step.path, contracts)
         if contract is None:
             same_path = sorted({
@@ -183,8 +231,27 @@ def validate_scenario(scenario: AcceptanceScenario, contracts: Iterable[Any]) ->
                 message=f"step {number} calls `{step.call}`, which matches no API contract entry{hint}",
             ))
             continue
-        if not 200 <= step.expect.status < 300:
+        route = f"{str(contract.method).upper()} {contract.path}"
+        status = step.expect.status
+        if status >= 400:
+            declared = sorted({e.status for e in (getattr(contract, "errors", None) or [])})
+            if declared and status not in declared and status != VALIDATION_ERROR_STATUS:
+                violations.append(ScenarioViolation(
+                    step=number, kind="undeclared_error_status",
+                    message=(
+                        f"step {number} (`{step.call}`) expects status {status}, which is not an error status "
+                        f"of {route} (its errors: {', '.join(map(str, declared))}, or {VALIDATION_ERROR_STATUS})"
+                    ),
+                ))
             continue
+        if not 200 <= status < 300:
+            continue
+        success = getattr(contract, "success_status", 200)
+        if status != success:
+            violations.append(ScenarioViolation(
+                step=number, kind="wrong_success_status",
+                message=f"step {number} (`{step.call}`) expects status {status}, but {route} succeeds with {success}",
+            ))
         response = dict(contract.response_body or {})
         for field in step.expect.fields:
             if _field_root(field) not in response:

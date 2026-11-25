@@ -11,7 +11,11 @@ from dataclasses import replace
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from agents.test import DROPPED_FILE, NOT_TESTABLE_FILE, SCENARIOS_FILE, TestAgent, scenario_json
+import pytest
+
+from agents.test import (
+    DROPPED_FILE, ERROR_FILE, NOT_TESTABLE_FILE, SCENARIOS_FILE, TestAgent, parse_test_reply, scenario_json,
+)
 from core.state import APIContract, FileManifest, ProjectState
 from graph.graph import build_graph
 from providers.llm.scripted import ScriptedLLMProvider
@@ -109,16 +113,16 @@ def test_a_scenario_the_contract_validator_rejects_goes_to_the_fix_entry_point(w
     fix = test.requests[1].user_message
     assert "GET /api/tasks" in fix
     assert "matches no API contract entry" in fix
-    assert [s.name for s in final.acceptance_scenarios] == ["list todos"]
+    assert [s.name for s in final.acceptance_scenarios] == ["list tasks"]  # the fix keeps the name
     assert final.dropped_scenarios == []
-    assert read_json(tmp_path, SCENARIOS_FILE) == [LIST_TODOS]
+    assert read_json(tmp_path, SCENARIOS_FILE) == [{**LIST_TODOS, "name": "list tasks"}]
 
 
 def test_an_unknown_expected_field_goes_to_the_fix_entry_point(workspace):
     test, _, final = run_with_test_agent(workspace, [reply(WRONG_FIELD), LIST_TODOS], "test-agent-fix-field")
 
     assert "expects field 'total'" in test.requests[1].user_message
-    assert [s.name for s in final.acceptance_scenarios] == ["list todos"]
+    assert [s.steps[0].expect.fields for s in final.acceptance_scenarios] == [{"items": []}]
 
 
 def test_a_scenario_still_invalid_after_two_fixes_is_dropped_and_listed_as_dropped(workspace, tmp_path):
@@ -130,11 +134,11 @@ def test_a_scenario_still_invalid_after_two_fixes_is_dropped_and_listed_as_dropp
     assert [s.name for s in final.acceptance_scenarios] == ["list todos"]
     [dropped] = final.dropped_scenarios
     assert dropped.fixes == 2
-    assert dropped.scenario.name == "count todos"
+    assert dropped.scenario.name == "list tasks"  # a fix keeps the original name
     assert "expects field 'total'" in dropped.reason
 
     [written] = read_json(tmp_path, DROPPED_FILE)
-    assert written["scenario"] == WRONG_FIELD
+    assert written["scenario"] == {**WRONG_FIELD, "name": "list tasks"}
     assert written["fixes"] == 2
     assert read_json(tmp_path, SCENARIOS_FILE) == [LIST_TODOS]
 
@@ -162,3 +166,104 @@ def test_output_still_malformed_after_every_retry_records_an_error_and_no_scenar
 
     assert "acceptance_scenarios" not in changes
     assert [e["agent"] for e in changes["errors"]] == ["TestAgent"]
+
+
+def test_output_still_malformed_after_every_retry_still_writes_the_files_with_an_error_note(workspace, tmp_path):
+    state = ProjectState(project_id="test-agent-malformed-files")
+    test = ScriptedLLMProvider("test", calls=["nope", "still nope"])
+
+    TestAgent(provider=test, backoff=0, retries=2, workspace=workspace).run(state)
+
+    assert read_json(tmp_path, SCENARIOS_FILE) == []
+    assert read_json(tmp_path, NOT_TESTABLE_FILE) == []
+    assert read_json(tmp_path, DROPPED_FILE) == []
+    assert "malformed" in read_json(tmp_path, ERROR_FILE)["error"]
+
+
+def todo_state(project_id) -> ProjectState:
+    state = ProjectState(project_id=project_id)
+    state.requirements.functional_requirements = ["User can list todos"]
+    state.requirements.non_functional_requirements = ["Responses under 200ms"]
+    state.architecture.api_contracts = [
+        APIContract(method="GET", path="/api/todos", auth_required=False, response_body={"items": "list"}),
+    ]
+    return state
+
+
+def test_one_malformed_scenario_is_dropped_and_the_rest_of_the_reply_is_kept(workspace, tmp_path):
+    no_steps = {"name": "no steps", "requirement": "FR-001", "steps": []}
+    test = ScriptedLLMProvider("test", calls=[
+        reply(LIST_TODOS, no_steps, not_testable=NOT_TESTABLE + [{"requirement": "NFR-002"}]),
+    ])
+
+    changes = TestAgent(provider=test, backoff=0, workspace=workspace).run(todo_state("test-agent-lenient"))
+
+    assert len(test.requests) == 1
+    assert [s["name"] for s in changes["acceptance_scenarios"]] == ["list todos"]
+    assert changes["not_testable_by_api"] == NOT_TESTABLE
+    [dropped] = changes["dropped_scenarios"]
+    assert dropped["fixes"] == 0
+    assert "steps" in dropped["reason"]
+    [written] = read_json(tmp_path, DROPPED_FILE)
+    assert written["scenario"] == no_steps
+
+
+def test_a_reply_that_is_not_a_json_object_is_rejected():
+    with pytest.raises(ValueError):
+        parse_test_reply('["not", "an", "object"]')
+
+
+def test_a_malformed_fix_is_asked_again(workspace):
+    test = ScriptedLLMProvider("test", calls=[reply(WRONG_ROUTE), "no JSON here", LIST_TODOS])
+
+    changes = TestAgent(provider=test, backoff=0, retries=2, workspace=workspace).run(todo_state("test-agent-fix-retry"))
+
+    assert len(test.requests) == 3
+    assert test.requests[2].user_message == test.requests[1].user_message
+    assert [s["steps"][0]["call"] for s in changes["acceptance_scenarios"]] == ["GET /api/todos"]
+
+
+def test_a_fix_keeps_the_scenarios_name_and_requirement(workspace):
+    renamed = {**LIST_TODOS, "name": "something else", "requirement": "NFR-001"}
+    test = ScriptedLLMProvider("test", calls=[reply(WRONG_ROUTE), renamed])
+
+    changes = TestAgent(provider=test, backoff=0, workspace=workspace).run(todo_state("test-agent-fix-keeps"))
+
+    [accepted] = changes["acceptance_scenarios"]
+    assert (accepted["name"], accepted["requirement"]) == ("list tasks", "FR-001")
+
+
+def test_a_scenario_for_an_unknown_requirement_goes_to_the_fix_entry_point(workspace):
+    unknown = {**LIST_TODOS, "requirement": "FR-042"}
+    test = ScriptedLLMProvider("test", calls=[reply(unknown), unknown, unknown])
+
+    changes = TestAgent(provider=test, backoff=0, workspace=workspace).run(todo_state("test-agent-unknown-req"))
+
+    assert "FR-042" in test.requests[1].user_message
+    assert changes["dropped_scenarios"][0]["scenario"]["requirement"] == "FR-042"
+
+
+def test_headers_are_written_with_the_scenario_and_the_prompt_says_how_to_authenticate(workspace, tmp_path):
+    state = todo_state("test-agent-headers")
+    state.architecture.api_contracts += [
+        APIContract(method="POST", path="/api/login", auth_required=False,
+                    request_body={"username": "str"}, response_body={"token": "str"}),
+        APIContract(method="GET", path="/api/me", response_body={"username": "str"}),
+    ]
+    me = {
+        "name": "see me", "requirement": "FR-001",
+        "steps": [
+            {"call": "POST /api/login", "body": {"username": "ann"},
+             "expect": {"status": 200}, "save": {"token": "token"}},
+            {"call": "GET /api/me", "headers": {"Authorization": "Bearer {token}"},
+             "expect": {"status": 200, "fields": {"username": "ann"}}},
+        ],
+    }
+    test = ScriptedLLMProvider("test", calls=[reply(me)])
+
+    TestAgent(provider=test, backoff=0, workspace=workspace).run(state)
+
+    assert read_json(tmp_path, SCENARIOS_FILE) == [me]
+    system = test.requests[0].system_prompt
+    assert "auth_required" in system and "Bearer {token}" in system
+    assert "not_testable_by_api" in system
