@@ -44,6 +44,9 @@ Your job is to generate the complete source code for a backend file and its mani
    at `/`, registered after every API route (FastAPI: `app.mount("/", StaticFiles(directory=..., html=True))` last).
    The HTML links its assets with relative paths, so never serve them only under `/static/...` or per-file routes.
 10. Do NOT write tests (no test functions, test classes or test fixtures): the Test agent owns the test suite.
+11. Honour each route's contract "success_status" and "errors": return exactly that success status
+   on success, and exactly the listed error status when its condition holds (e.g. 404 when the
+   record does not exist, never 500).
 Return JSON: {{"code":"<full source>","classes":[{{"name":"<class name>","arguments":[{{"name":"<param>","type":"<type>","default":""}}],"docstring":"<desc>"}}],"functions":[{{"name":"<func name>","arguments":[{{"name":"<param>","type":"<type>","default":""}}],"return_type":"<type>","docstring":"<desc>"}}]}}
 
 {persistence}
@@ -71,9 +74,16 @@ def _api_contracts(ctx: FileContext) -> str:
             f"- {lock} {c.method} {c.path}\n"
             f"  Description: {c.description}\n"
             f"  Request Body: {c.request_body}\n"
-            f"  Response Body: {c.response_body}"
+            f"  Response Body: {c.response_body}\n"
+            f"  Success status: {c.success_status}\n"
+            f"  Errors: {_error_cases(c)}"
         )
     return "\n".join(lines)
+
+
+def _error_cases(contract: Any) -> str:
+    cases = getattr(contract, "errors", None) or []
+    return "; ".join(f"{e.status} when {e.condition}" for e in cases) or "(none)"
 
 
 def _layer_rules(ctx: FileContext) -> str:

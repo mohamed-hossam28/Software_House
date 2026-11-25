@@ -21,10 +21,12 @@ from concurrent.futures import ThreadPoolExecutor, Future
 from threading import Lock
 from typing import Any, NamedTuple
 
+from pydantic import ValidationError
+
 from .base import BaseAgent
 from agents.utils import as_list
 from core.entity_contract import FIELD_TYPES
-from core.state import ProjectState, ArchData, SRSData, APIContract, classify_complexity, build_persistence_contract, persistence_mandate, DEFAULT_DATABASE, is_supported_database
+from core.state import ProjectState, ArchData, SRSData, APIContract, APIErrorCase, classify_complexity, build_persistence_contract, persistence_mandate, DEFAULT_DATABASE, is_supported_database
 
 logger = logging.getLogger(__name__)
 
@@ -268,8 +270,48 @@ def _validated_contracts(raw: Any) -> list[APIContract]:
             description   = str(item.get("description", "")),
             request_body  = {str(k): str(v) for k, v in req_body.items()} if isinstance(req_body, dict) else {},
             response_body = {str(k): str(v) for k, v in res_body.items()} if isinstance(res_body, dict) else {},
+            success_status   = _success_status(item.get("success_status")),
+            errors           = _error_cases(item.get("errors")),
+            used_by_frontend = bool(item.get("used_by_frontend", False)),
         ))
     return valid
+
+
+def _success_status(raw: Any) -> int:
+    """The route's 2xx success status; anything else falls back to 200."""
+    try:
+        status = int(raw)
+    except (TypeError, ValueError):
+        return 200
+    return status if 200 <= status <= 299 else 200
+
+
+def _error_cases(raw: Any) -> list[APIErrorCase]:
+    """The route's error cases; an entry that is not a valid status + condition is dropped."""
+    if not isinstance(raw, list):
+        return []
+    cases: list[APIErrorCase] = []
+    for item in raw:
+        try:
+            cases.append(APIErrorCase.model_validate(item))
+        except ValidationError:
+            logger.warning("[ArchitectureAgent] invalid error case %r - skipped.", item)
+    return cases
+
+
+#: The route Runtime verification polls to tell when the app is up.
+HEALTH_CONTRACT = APIContract(
+    method="GET", path="/health", auth_required=False,
+    description="Health check: answers once the app is up.",
+    response_body={"status": "str"}, success_status=200, used_by_frontend=False,
+)
+
+
+def with_health_route(contracts: list[APIContract]) -> list[APIContract]:
+    """The contracts with GET /health appended when they lack it; unchanged otherwise."""
+    if any(c.method == "GET" and c.path.rstrip("/") == "/health" for c in contracts):
+        return contracts
+    return [*contracts, HEALTH_CONTRACT.model_copy(deep=True)]
 
 
 def _srs_block(srs: SRSData) -> str:
@@ -361,11 +403,21 @@ API_CONTRACTS_SYSTEM = _BASE_SYSTEM + """
 Your task: list every REST API endpoint the backend must expose.
 Tag each endpoint with an owner_component from the system_components list.
 Include realistic request_body and response_body shapes (field names + types as strings).
+For every endpoint also give:
+- "success_status": the 2xx status it returns on success (e.g. 200 read/update, 201 create, 204 delete).
+- "errors": every way it fails, each a 4xx/5xx "status" plus the "condition" when it happens
+  (e.g. {"status":404,"condition":"no todo has that id"}, {"status":422,"condition":"the title is blank"}).
+- "used_by_frontend": true when the frontend calls it, false otherwise.
+Include "GET /health" (no auth, returns {"status":"str"}).
+The backend serves the frontend at "/": NEVER plan a separate "/static/..." route
+(or any other route) for frontend assets.
 Return JSON:
 {"api_contracts": [
   {"method":"<HTTP verb>","path":"<URL>","auth_required":true|false,
    "description":"<what it does>","owner_component":"<ServiceName>",
-   "request_body":{"<field>":"<type>"},"response_body":{"<field>":"<type>"}}
+   "request_body":{"<field>":"<type>"},"response_body":{"<field>":"<type>"},
+   "success_status":<2xx int>,"errors":[{"status":<4xx/5xx int>,"condition":"<when>"}],
+   "used_by_frontend":true|false}
 ]}
 """
 
@@ -528,7 +580,7 @@ class ArchitectureAgent(BaseAgent):
         ps.architecture = ArchData(
             tech_stack               = merged_stack,
             system_components        = as_list(results.get("system_components", [])),
-            api_contracts            = _validated_contracts(results.get("api_contracts", [])),
+            api_contracts            = with_health_route(_validated_contracts(results.get("api_contracts", []))),
             database_schema_overview = str(results.get("database_schema_overview", "")).strip(),
             entities                 = results.get("entities", []),
             security_requirements    = as_list(results.get("security_requirements", [])),

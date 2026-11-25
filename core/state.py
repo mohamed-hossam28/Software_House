@@ -552,6 +552,12 @@ class SRSData(BaseModel):
     clarifying_questions: list[str] = Field(default_factory=list)   # raised if prompt is ambiguous
     is_complete: bool = False
 
+class APIErrorCase(BaseModel):
+    """One way a route fails: its status and when it happens (e.g. 404 when no todo has that id)."""
+    status:    int = Field(ge=400, le=599)
+    condition: str = Field(min_length=1, pattern=r"\S")
+
+
 class APIContract(BaseModel):
     """A single REST endpoint contract produced by the Architecture Agent."""
     method:        str                        # HTTP verb: GET, POST, PUT, DELETE, PATCH
@@ -560,6 +566,9 @@ class APIContract(BaseModel):
     description:   str = ""                   # what the endpoint does
     request_body:  dict[str, str] = Field(default_factory=dict)   # field → type
     response_body: dict[str, str] = Field(default_factory=dict)   # field → type
+    success_status:   int = Field(default=200, ge=200, le=299)    # e.g. 201 create, 204 delete
+    errors:           list[APIErrorCase] = Field(default_factory=list)
+    used_by_frontend: bool = False
 
 class ArchData(BaseModel):
     """Output of the Architecture Agent."""
