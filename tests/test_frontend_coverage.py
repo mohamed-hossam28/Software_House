@@ -1,0 +1,153 @@
+"""
+Frontend coverage check: every `used_by_frontend` contract route has a frontend call.
+
+Seam: core.static_checks.run_all_checks(files, manifest, architecture), filtered
+to the "frontend_coverage" check.
+"""
+import sys, os
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+
+from core.state import APIContract, ArchData, CodeManifest, FileManifest, FindingSeverity
+from core.static_checks import run_all_checks
+
+APP_JS = "output/frontend/app.js"
+API_JS = "output/frontend/api.js"
+
+TODO_CONTRACTS = [
+    ("GET", "/api/todos", True),
+    ("POST", "/api/todos", True),
+    ("PATCH", "/api/todos/{id}", True),
+    ("GET", "/health", False),
+]
+
+
+def make_architecture(contracts) -> ArchData:
+    return ArchData(api_contracts=[
+        APIContract(method=m, path=p, description="synthetic", used_by_frontend=used)
+        for m, p, used in contracts
+    ])
+
+
+def make_manifest(*paths: str, agent: str = "frontend", purpose: str = "UI") -> CodeManifest:
+    manifest = CodeManifest()
+    for path in paths:
+        manifest.files[path] = FileManifest(
+            agent=agent, task_id=f"task-{path}", filepath=path, purpose=purpose,
+        )
+    return manifest
+
+
+def coverage(files, manifest=None, contracts=TODO_CONTRACTS):
+    manifest = manifest if manifest is not None else make_manifest(*files)
+    return [
+        f for f in run_all_checks(files, manifest, make_architecture(contracts))
+        if f.check == "frontend_coverage"
+    ]
+
+
+# Last run's shape: list rendered, add form and checkboxes present, no POST/PATCH call.
+GET_ONLY_JS = """
+const API_BASE = '';
+async function loadTodos() {
+  const res = await fetch(`${API_BASE}/api/todos`);
+  return res.json();
+}
+document.querySelector('#add-form').addEventListener('submit', (e) => e.preventDefault());
+"""
+
+FULL_JS = """
+const API_BASE = '';
+async function loadTodos() {
+  return (await fetch(`${API_BASE}/api/todos`)).json();
+}
+async function addTodo(title) {
+  return fetch(`${API_BASE}/api/todos`, {method: 'POST', body: JSON.stringify({title})});
+}
+async function toggleTodo(id, completed) {
+  return fetch(`${API_BASE}/api/todos/${id}`, {method: 'PATCH', body: JSON.stringify({completed})});
+}
+"""
+
+
+class TestMissingCalls:
+    def test_missing_post_and_patch_are_flagged_naming_method_and_path(self):
+        findings = coverage({APP_JS: GET_ONLY_JS})
+        messages = sorted(f.message for f in findings)
+        assert len(findings) == 2
+        assert all(f.severity == FindingSeverity.ERROR for f in findings)
+        assert any("PATCH /api/todos/{id}" in m for m in messages)
+        assert any("POST /api/todos" in m for m in messages)
+
+    def test_present_calls_pass(self):
+        assert coverage({APP_JS: FULL_JS}) == []
+
+    def test_routes_not_used_by_frontend_are_not_required(self):
+        # /health is never called and is not marked used_by_frontend.
+        findings = coverage({APP_JS: FULL_JS})
+        assert not any("/health" in f.message for f in findings)
+
+    def test_method_must_match_not_just_path(self):
+        js = "fetch('/api/todos'); fetch('/api/todos/1', {method: 'PUT'});"
+        findings = coverage({APP_JS: js})
+        assert len(findings) == 2
+        assert any("POST /api/todos" in f.message for f in findings)
+        assert any("PATCH /api/todos/{id}" in f.message for f in findings)
+
+    def test_no_frontend_js_at_all_reports_every_used_route(self):
+        manifest = make_manifest("output/frontend/index.html")
+        findings = coverage({"output/frontend/index.html": "<html></html>"}, manifest)
+        assert len(findings) == 3
+
+
+class TestRequestHelperCalls:
+    def test_calls_through_request_helper_count(self):
+        api = """
+        export class Api {
+          async request(path, options = {}) {
+            return fetch(`${API_BASE}${path}`, options);
+          }
+          list() { return this.request('/todos'); }
+          add(title) { return this.request('/todos', {method: 'POST', body: title}); }
+          toggle(id) { return this.request(`/todos/${id}`, {method: 'PATCH'}); }
+        }
+        const API_BASE = '';
+        """
+        contracts = [
+            ("GET", "/todos", True), ("POST", "/todos", True), ("PATCH", "/todos/{id}", True),
+        ]
+        assert coverage({API_JS: api}, contracts=contracts) == []
+
+
+class TestRepairOwnership:
+    def test_findings_target_planned_frontend_api_file(self):
+        files = {APP_JS: GET_ONLY_JS, API_JS: "export const x = 1;"}
+        manifest = make_manifest(APP_JS)
+        manifest.files[API_JS] = FileManifest(
+            agent="frontend", task_id="t-api", filepath=API_JS,
+            purpose="API client wrapping fetch",
+        )
+        manifest.files["output/backend/main.py"] = FileManifest(
+            agent="backend", task_id="t-be", filepath="output/backend/main.py",
+            purpose="API routes",
+        )
+        findings = coverage(files, manifest)
+        assert findings
+        assert all(f.file == API_JS for f in findings)
+        assert all(manifest.owner_of(f.file) == "frontend" for f in findings)
+
+    def test_findings_fall_back_to_frontend_entry_script(self):
+        findings = coverage({APP_JS: GET_ONLY_JS})
+        assert findings
+        assert all(f.file == APP_JS for f in findings)
+
+    def test_backend_files_are_never_targets(self):
+        manifest = make_manifest("output/backend/api.js", agent="backend", purpose="API client")
+        manifest.files[APP_JS] = FileManifest(
+            agent="frontend", task_id="t", filepath=APP_JS, purpose="UI",
+        )
+        findings = coverage({APP_JS: GET_ONLY_JS}, manifest)
+        assert findings and all(f.file == APP_JS for f in findings)
+
+    def test_run_without_a_frontend_is_not_checked(self):
+        manifest = make_manifest("output/backend/main.py", agent="backend")
+        assert coverage({"output/backend/main.py": "x = 1\n"}, manifest) == []
