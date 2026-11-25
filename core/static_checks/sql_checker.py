@@ -10,9 +10,11 @@ line-tracked); the contract's migration directory, when it names one, marks
 migration files the same way. Every other Python file contributes
 its SQL strings (extracted with ast, so findings carry the Python source
 line): the first string argument of `text(...)` calls, always, and any other
-string literal with SQL statement structure — `SELECT <columns> FROM`,
-`INSERT INTO <table> (`, `UPDATE <table> SET`, `DELETE FROM <table>` ending or
-followed by WHERE, CTEs and table DDL. Docstrings, lone keywords ("update")
+string literal with SQL statement structure — `SELECT <list> FROM <table|(>`
+whose list is not prose (two bare words in a row), `INSERT INTO <table> (`,
+`UPDATE <table> SET`, `DELETE FROM <table> [alias]` ending or followed by
+WHERE, CTEs and table DDL. A one-word list ("Select name from users") cannot
+be told from SQL and is checked as SQL. Docstrings, lone keywords ("update")
 and prose ("Delete a todo", a route summary) are never SQL. .sql files outside the migration
 directory are still parsed: a parse error should never slip through.
 
@@ -55,18 +57,33 @@ from core.state import FindingSeverity, StaticFinding
 #: A table name, optionally schema-qualified or quoted.
 _NAME = r'[\w."`\[\]]+'
 
-#: One SELECT-list item: *, a (qualified) name, parameter or literal, or a
-#: function call, optionally aliased with AS. Two bare words ("a todo") are prose.
-_SELECT_ITEM = r"(?:\*|[\w.:]+(?:\.\*)?|\w+\s*\([^()]*\))(?:\s+AS\s+\w+)?"
+#: A SELECT statement's skeleton: SELECT <list> FROM <name or (subquery)>.
+#: The list is captured so prose ("Select a todo from the list") can be told apart.
+_SELECT_RE = re.compile(
+    rf"^\s*SELECT\s+(?P<items>.+?)\s+FROM\s*(?:\(|(?<=\s){_NAME})",
+    re.IGNORECASE | re.DOTALL,
+)
+
+#: SQL keywords that may sit between bare words in a SELECT list.
+_SELECT_KEYWORDS = {
+    "all", "and", "as", "asc", "between", "by", "case", "cast", "desc",
+    "distinct", "else", "end", "exists", "false", "filter", "from", "ilike",
+    "in", "interval", "is", "like", "not", "null", "or", "over", "partition",
+    "select", "then", "top", "true", "when", "where",
+}
+
+#: Quoted literals/identifiers ('a b', "id", `id`) are atoms, never prose words.
+_QUOTED_RE = re.compile(r"'[^']*'|\"[^\"]*\"|`[^`]*`")
+_TOKEN_RE = re.compile(r"[A-Za-z_][\w.]*|\S")
 
 #: Python string literals with SQL statement structure are treated as SQL.
 #: A keyword alone ("update") or a sentence ("Delete a todo") has none.
+#: SELECT is recognised separately (_is_select_statement).
 _SQL_STATEMENT_RE = re.compile(
     r"^\s*(?:"
-    rf"SELECT\s+(?:DISTINCT\s+)?{_SELECT_ITEM}(?:\s*,\s*{_SELECT_ITEM})*\s+FROM\s+{_NAME}"
-    rf"|INSERT\s+(?:OR\s+\w+\s+)?INTO\s+{_NAME}\s*(?:\(|VALUES\b|SELECT\b|DEFAULT\b)"
+    rf"INSERT\s+(?:OR\s+\w+\s+)?INTO\s+{_NAME}\s*(?:\(|VALUES\b|SELECT\b|DEFAULT\b)"
     rf"|UPDATE\s+{_NAME}\s+SET\s"
-    rf"|DELETE\s+FROM\s+{_NAME}\s*(?:$|;|WHERE\b|RETURNING\b|USING\b)"
+    rf"|DELETE\s+FROM\s+{_NAME}(?:\s*(?:$|;)|\s+(?:(?:AS\s+)?\w+\s+)?(?:WHERE|RETURNING|USING)\b)"
     r"|WITH\s+(?:RECURSIVE\s+)?\w+\s+AS\s*\("
     rf"|CREATE\s+(?:UNIQUE\s+)?(?:TABLE|INDEX)\s+(?:IF\s+NOT\s+EXISTS\s+)?{_NAME}\s*(?:\(|ON\b)"
     rf"|ALTER\s+TABLE\s+{_NAME}\s+(?:ADD|DROP|RENAME|ALTER)\b"
@@ -74,6 +91,40 @@ _SQL_STATEMENT_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+
+
+def _looks_like_sql(value: str) -> bool:
+    """True when a Python string literal has SQL statement structure."""
+    return bool(_SQL_STATEMENT_RE.match(value)) or _is_select_statement(value)
+
+
+def _is_select_statement(value: str) -> bool:
+    """SELECT <list> FROM <name|(>, unless the list reads as prose.
+
+    Prose is two or more bare words in a row ("a todo", "the first item"):
+    SQL separates select-list words with punctuation, operators or keywords
+    (`t.id, CASE WHEN a THEN 1 END`, `id+1`, `max(id)`). A one-word list
+    ("Select name from users") is indistinguishable from SQL and counts as it.
+    """
+    match = _SELECT_RE.match(value)
+    if not match:
+        return False
+    items = _QUOTED_RE.sub("?", match.group("items"))
+    tokens = _TOKEN_RE.findall(items)
+    run = 0
+    for index, token in enumerate(tokens):
+        following = tokens[index + 1] if index + 1 < len(tokens) else ""
+        bare = (
+            (token[0].isalpha() or token[0] == "_")
+            and "." not in token
+            and token.lower() not in _SELECT_KEYWORDS
+            and following != "("
+        )
+        run = run + 1 if bare else 0
+        if run >= 2:
+            return False
+    return True
+
 
 #: DDL calls that declare a table followed by Column(...) arguments.
 _TABLE_CALLS = {"create_table", "Table"}
@@ -241,7 +292,7 @@ def _python_sql_strings(filepath: str, code: str) -> list[tuple[str, int, str]]:
     }
     for node in ast.walk(tree):
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            if id(node) not in docstrings and _SQL_STATEMENT_RE.match(node.value):
+            if id(node) not in docstrings and _looks_like_sql(node.value):
                 strings.append((filepath, node.lineno, node.value))
         elif isinstance(node, ast.Call):
             func = node.func

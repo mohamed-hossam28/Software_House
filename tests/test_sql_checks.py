@@ -327,6 +327,41 @@ class TestWhatCountsAsSql:
         assert [f.check for f in findings] == ["sql_columns"]
         assert "body" in findings[0].message
 
+    @pytest.mark.parametrize("query", [
+        "SELECT id+1 FROM todos",
+        "SELECT coalesce(max(id),0)+1 FROM todos",
+        "SELECT t.id, CASE WHEN t.is_completed THEN 1 END FROM todos t",
+        'SELECT "id" FROM todos',
+        "SELECT id, (SELECT 1) FROM todos",
+        "SELECT * FROM (SELECT id FROM todos) t",
+        "SELECT id,\n       title\n  FROM todos\n WHERE id = :i",
+        "\n    SELECT id\n    FROM todos\n",
+        "DELETE FROM todos t WHERE t.id = :i",
+        "DELETE FROM todos AS t WHERE t.id = :i",
+    ])
+    def test_sql_expressions_aliases_and_multiline_are_recognised(self, query):
+        """Recognition reaches real SQL: a broken variant must be reported."""
+        assert self.check(f"QUERY = {query!r}\n") == []
+        findings = self.check(f"QUERY = {query + ' WHERE WHERE'!r}\n")
+        assert [f.check for f in findings] == ["sql_parse"]
+
+    @pytest.mark.parametrize("prose", [
+        "Select a todo from the list",
+        "Select the first item from the store",
+        "Select a todo from (the list)",
+        "Delete a todo",
+        "Delete from ghosts failed",
+    ])
+    def test_prose_with_select_or_delete_is_not_sql(self, prose):
+        assert self.check(f"MSG = {prose!r}\n") == []      # as text(...) each would err
+
+    def test_sql_shaped_prose_is_treated_as_sql(self):
+        """Documented limitation: a one-word SELECT list over FROM <name> is
+        indistinguishable from SQL, so 'Select name from users' is checked
+        (and here reports its unknown table)."""
+        findings = self.check('MSG = "Select name from users"\n')
+        assert [f.check for f in findings] == ["sql_tables"]
+
     def test_broken_sql_statement_in_plain_string_is_checked(self):
         findings = self.check('QUERY = "SELECT title FROM todos WHERE"\n')
         assert [f.check for f in findings] == ["sql_parse"]
