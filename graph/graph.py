@@ -1,6 +1,6 @@
 import os
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from langgraph.graph import StateGraph, START, END
 from langgraph.checkpoint.memory import MemorySaver
 
@@ -33,7 +33,9 @@ from providers.llm.base import BaseLLMProvider
 class AgentProviders:
     """
     One LLM provider per agent: a provider instance, or a provider name the
-    agent resolves through the LLM factory when it is constructed.
+    agent resolves through the LLM factory when it is constructed, plus the
+    model each agent sends to it (*models*, by agent name). An agent missing
+    from *models* uses the model settings resolve for it.
     """
     requirements: BaseLLMProvider | str
     architecture: BaseLLMProvider | str
@@ -43,22 +45,22 @@ class AgentProviders:
     frontend: BaseLLMProvider | str
     integration: BaseLLMProvider | str
     docs: BaseLLMProvider | str
+    models: dict[str, str] = field(default_factory=dict)
 
     @classmethod
     def from_settings(cls) -> "AgentProviders":
-        """The providers chosen by settings: the default provider for planning
-        agents and Integration, the coding provider for the coding agents and Docs."""
-        planning, coding = settings.default_provider, settings.coding_provider_name
+        """Each agent's own provider and model, as settings resolve them (LLM per agent)."""
+        agents = ("requirements", "architecture", "planner", "database",
+                  "backend", "frontend", "integration", "docs")
+        llms = {agent: settings.agent_llm(agent) for agent in agents}
         return cls(
-            requirements=planning,
-            architecture=planning,
-            planner=planning,
-            database=coding,
-            backend=coding,
-            frontend=coding,
-            integration=planning,
-            docs=coding,
+            **{agent: llm.provider for agent, llm in llms.items()},
+            models={agent: llm.model for agent, llm in llms.items()},
         )
+
+    def model_for(self, agent: str) -> str:
+        """The model *agent* sends to its provider."""
+        return self.models.get(agent) or settings.agent_llm(agent).model
 
 
 def build_graph(
@@ -80,15 +82,15 @@ def build_graph(
     workflow = StateGraph(ProjectState)
 
     # Add Nodes
-    workflow.add_node("requirements", make_requirements_node(providers.requirements))
+    workflow.add_node("requirements", make_requirements_node(providers.requirements, providers.model_for("requirements")))
     workflow.add_node("human", human_clarifying_questions_node)
-    workflow.add_node("architecture", make_architecture_node(providers.architecture))
-    workflow.add_node("planner", make_planner_node(providers.planner))
-    workflow.add_node("database", make_database_node(providers.database, workspace))
-    workflow.add_node("backend", make_backend_node(providers.backend, workspace))
-    workflow.add_node("frontend", make_frontend_node(providers.frontend, workspace))
-    workflow.add_node("integration", make_integration_node(providers.integration, workspace))
-    workflow.add_node("docs", make_docs_node(providers.docs, workspace))
+    workflow.add_node("architecture", make_architecture_node(providers.architecture, providers.model_for("architecture")))
+    workflow.add_node("planner", make_planner_node(providers.planner, providers.model_for("planner")))
+    workflow.add_node("database", make_database_node(providers.database, workspace, providers.model_for("database")))
+    workflow.add_node("backend", make_backend_node(providers.backend, workspace, providers.model_for("backend")))
+    workflow.add_node("frontend", make_frontend_node(providers.frontend, workspace, providers.model_for("frontend")))
+    workflow.add_node("integration", make_integration_node(providers.integration, workspace, providers.model_for("integration")))
+    workflow.add_node("docs", make_docs_node(providers.docs, workspace, providers.model_for("docs")))
     workflow.add_node("finalize", make_finalize_node(workspace))
 
     # Add Edges

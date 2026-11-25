@@ -172,3 +172,27 @@ def test_readme_is_written_after_integration_from_the_repaired_files(workspace, 
     assert (tmp_path / README).read_text(encoding="utf-8") == README_REPLY["code"].strip()
     # The coding agents ran before integration: none of them asked for the README.
     assert not [r for r in providers.backend.requests if README in r.files]
+
+
+def test_every_agent_calls_its_provider_with_its_own_model(workspace):
+    from dataclasses import replace
+    agents = ("requirements", "architecture", "planner", "database", "backend",
+              "frontend", "integration", "docs")
+    providers = scripted_providers(
+        backend_replies={
+            **BACKEND_REPLIES,
+            ROUTES: {**STUB_REPLIES["backend"], "code": BROKEN_ROUTES},
+        },
+        integration_calls=[json.dumps({"filepath": ROUTES, "code": REPAIRED_ROUTES})],
+    )
+    providers = replace(providers, models={agent: f"{agent}-model" for agent in agents})
+    graph = build_graph(providers, workspace)
+    state = ProjectState(project_id="graph-models", project_name="TodoGraph")
+    state.requirements.raw_prompt = "Build a todo app that stores todos in SQLite."
+
+    run_pipeline(graph, state)
+
+    for agent in agents:
+        requests = getattr(providers, agent).requests
+        assert requests, agent
+        assert {r.model for r in requests} == {f"{agent}-model"}, agent

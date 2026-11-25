@@ -42,6 +42,7 @@ class ScriptedRequest:
     system_prompt: str
     user_message: str
     files: list[str] = field(default_factory=list)  # from the header; [] for a call
+    model: str = ""  # the model the agent asked for
 
 
 def _as_text(reply: Reply) -> str:
@@ -88,7 +89,7 @@ class ScriptedLLMProvider(BaseLLMProvider):
     ) -> LLMResponse:
         paths = parse_request_header(user_message)
         with self._lock:
-            self.requests.append(ScriptedRequest(system_prompt, user_message, list(paths)))
+            self.requests.append(ScriptedRequest(system_prompt, user_message, list(paths), model))
             text = self._file_reply(paths) if paths else self._call_reply()
         if stream and chunk_callback is not None:
             chunk_callback(text)

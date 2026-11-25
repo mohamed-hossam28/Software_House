@@ -1,7 +1,56 @@
+from dataclasses import dataclass
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from pydantic import Field, AliasChoices
 from typing import Optional
 import os
+
+#: Every agent that can be given its own LLM provider and model in `.env`
+#: (`<AGENT>_PROVIDER` / `<AGENT>_MODEL`).
+AGENTS: tuple[str, ...] = (
+    "requirements", "architecture", "planner", "database", "backend",
+    "frontend", "test", "integration", "triage", "docs",
+)
+
+#: Each LLM provider's own default model, by provider name (aliases included).
+#: A model name is only ever sent to the provider it was chosen for.
+PROVIDER_DEFAULT_MODELS: dict[str, str] = {
+    "gemini": "gemini-2.0-flash",
+    "anthropic": "claude-sonnet-4-6",
+    "claude_code": "sonnet",
+    "opencode": "opencode/deepseek-v4.1-flash-free",
+    "open_router": "openai/gpt-oss-120b:free",
+    "openrouter": "openai/gpt-oss-120b:free",
+    "orca_router": "qwen/qwen3.8-27b-free",
+    "token_router": "deepseek/deepseek-v4-pro-0813-free",
+    "nara": "deepseek-3.2",
+    "apinex": "free/glm-5.3-flash",
+    "agent_router": "gpt-5.6-sol",
+    "agentrouter": "gpt-5.6-sol",
+}
+
+
+def _normalize_provider(provider: str) -> str:
+    return provider.lower().strip()
+
+
+def default_model_for(provider: str) -> str:
+    """The provider's own default model. Raises ValueError for an unknown provider."""
+    name = _normalize_provider(provider)
+    if name not in PROVIDER_DEFAULT_MODELS:
+        known = ", ".join(sorted(PROVIDER_DEFAULT_MODELS))
+        raise ValueError(f"Unknown LLM provider: '{provider}'. Known providers: {known}")
+    return PROVIDER_DEFAULT_MODELS[name]
+
+
+@dataclass(frozen=True)
+class AgentLLM:
+    """The LLM one agent uses: a provider name and a model meant for that provider."""
+    provider: str
+    model: str
+
+
+def _blank_to_none(value: Optional[str]) -> Optional[str]:
+    return value.strip() if value and value.strip() else None
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -33,9 +82,27 @@ class Settings(BaseSettings):
     default_provider: str = Field("open_router", validation_alias=AliasChoices("DEFAULY_PROVIDER", "default_provider", "DEFAULT_PROVIDER"))
     default_model: Optional[str] = Field(None, validation_alias=AliasChoices("default_model", "DEFAULT_MODEL"))
 
-    # Coding agent (backend / frontend / database) overrides — fall back to default when unset
-    coding_provider: Optional[str] = Field(None, validation_alias=AliasChoices("CODING_PROVIDER", "coding_provider"))
-    coding_model: Optional[str] = Field(None, validation_alias=AliasChoices("CODING_MODEL", "coding_model"))
+    # LLM per agent: `<AGENT>_PROVIDER` / `<AGENT>_MODEL` (see agent_llm). Empty = unset.
+    requirements_provider: Optional[str] = None
+    requirements_model: Optional[str] = None
+    architecture_provider: Optional[str] = None
+    architecture_model: Optional[str] = None
+    planner_provider: Optional[str] = None
+    planner_model: Optional[str] = None
+    database_provider: Optional[str] = None
+    database_model: Optional[str] = None
+    backend_provider: Optional[str] = None
+    backend_model: Optional[str] = None
+    frontend_provider: Optional[str] = None
+    frontend_model: Optional[str] = None
+    test_provider: Optional[str] = None
+    test_model: Optional[str] = None
+    integration_provider: Optional[str] = None
+    integration_model: Optional[str] = None
+    triage_provider: Optional[str] = None
+    triage_model: Optional[str] = None
+    docs_provider: Optional[str] = None
+    docs_model: Optional[str] = None
 
     default_max_tokens: Optional[int] = Field(None, validation_alias=AliasChoices("DEFAULT_MAX_TOKENS", "default_max_tokens"))
     default_retries: Optional[int]    = Field(None, validation_alias=AliasChoices("DEFAULT_RETRIES", "default_retries"))
@@ -75,40 +142,32 @@ class Settings(BaseSettings):
 
     @property
     def model_name(self) -> str:
-        if self.default_model:
-            return self.default_model
-        # Fallback defaults based on provider
-        provider = self.default_provider.lower().strip()
-        if provider == "gemini":
-            return "gemini-2.0-flash"
-        elif provider == "anthropic":
-            return "claude-sonnet-4-6"
-        elif provider == "claude_code":
-            return "sonnet"
-        elif provider == "opencode":
-            return "opencode/deepseek-v4.1-flash-free"
-        elif provider in ("open_router", "openrouter"):
-            return "openai/gpt-oss-120b:free"
-        elif provider == "orca_router":
-            return "qwen/qwen3.8-27b-free"
-        elif provider == "token_router":
-            return "deepseek/deepseek-v4-pro-0813-free"
-        elif provider == "nara":
-            return "deepseek-3.2"
-        elif provider == "apinex":
-            return "free/glm-5.3-flash"
-        elif provider in ("agent_router", "agentrouter"):
-            return "gpt-5.6-sol"
+        """The default model: DEFAULT_MODEL, or else DEFAULT_PROVIDER's own default model."""
+        return _blank_to_none(self.default_model) or default_model_for(self.default_provider)
+
+    def agent_llm(self, agent: str) -> AgentLLM:
+        """
+        The provider and model *agent* uses:
+
+        1. the agent's `<AGENT>_PROVIDER`, with its `<AGENT>_MODEL` or else that
+           provider's own default model (never DEFAULT_MODEL);
+        2. otherwise DEFAULT_PROVIDER with DEFAULT_MODEL, or else that provider's
+           default model.
+
+        Raises ValueError for an unknown agent or provider name.
+        """
+        if agent not in AGENTS:
+            raise ValueError(f"unknown agent '{agent}'. Agents: {', '.join(AGENTS)}")
+        provider = _blank_to_none(getattr(self, f"{agent}_provider"))
+        if provider is not None:
+            setting, model = f"{agent.upper()}_PROVIDER", _blank_to_none(getattr(self, f"{agent}_model"))
         else:
-            return "openai/gpt-oss-120b:free"
-
-    @property
-    def coding_model_name(self) -> str:
-        return self.coding_model or self.model_name
-
-    @property
-    def coding_provider_name(self) -> str:
-        return self.coding_provider or self.default_provider
+            setting, provider, model = "DEFAULT_PROVIDER", self.default_provider, _blank_to_none(self.default_model)
+        try:
+            provider_default = default_model_for(provider)
+        except ValueError as exc:
+            raise ValueError(f"{setting}='{provider}' for the {agent} agent: {exc}") from None
+        return AgentLLM(provider=_normalize_provider(provider), model=model or provider_default)
 
     @property
     def api_key(self) -> Optional[str]:

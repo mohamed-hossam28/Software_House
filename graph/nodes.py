@@ -43,12 +43,12 @@ def _state_from_dict(state: dict | ProjectState) -> ProjectState:
 
 # ── Node Definitions ─────────────────────────────────────────────────────────
 
-def make_requirements_node(provider: BaseLLMProvider | str) -> Callable[[dict], dict]:
+def make_requirements_node(provider: BaseLLMProvider | str, model: str | None = None) -> Callable[[dict], dict]:
     """
     Requirements node: runs the RequirementsAgent to generate the SRS.
     Receives full state dict, returns only changed fields as dict.
     """
-    model, max_tokens = settings.model_name, settings.req_max_tokens
+    model, max_tokens = model or settings.agent_llm("requirements").model, settings.req_max_tokens
     retries, backoff = settings.default_retries, settings.default_backoff
 
     def requirements_node(state: dict) -> dict:
@@ -130,12 +130,12 @@ def human_clarifying_questions_node(state: dict) -> dict:
     return diff_state(before, ps)
 
 
-def make_architecture_node(provider: BaseLLMProvider | str) -> Callable[[dict], dict]:
+def make_architecture_node(provider: BaseLLMProvider | str, model: str | None = None) -> Callable[[dict], dict]:
     """
     Architecture node: runs the ArchitectureAgent to generate design specs and API contracts.
     Receives full state dict, returns only changed fields as dict.
     """
-    model, max_tokens = settings.model_name, settings.arch_max_tokens
+    model, max_tokens = model or settings.agent_llm("architecture").model, settings.arch_max_tokens
     retries, backoff = settings.default_retries, settings.default_backoff
 
     def architecture_node(state: dict) -> dict:
@@ -153,12 +153,12 @@ def make_architecture_node(provider: BaseLLMProvider | str) -> Callable[[dict], 
     return architecture_node
 
 
-def make_planner_node(provider: BaseLLMProvider | str) -> Callable[[dict], dict]:
+def make_planner_node(provider: BaseLLMProvider | str, model: str | None = None) -> Callable[[dict], dict]:
     """
     Planner node: runs the PlannerAgent to decompose the design into prioritized files and tasks.
     Receives full state dict, returns only changed fields as dict.
     """
-    model, max_tokens = settings.model_name, settings.planner_max_tokens
+    model, max_tokens = model or settings.agent_llm("planner").model, settings.planner_max_tokens
     retries, backoff = settings.default_retries, settings.default_backoff
 
     def planner_node(state: dict) -> dict:
@@ -177,10 +177,9 @@ def make_planner_node(provider: BaseLLMProvider | str) -> Callable[[dict], dict]
 
 
 def _make_coding_node(
-    agent_cls: type[BaseAgent], provider: BaseLLMProvider | str, max_tokens: int, workspace: Workspace,
+    agent_cls: type[BaseAgent], provider: BaseLLMProvider | str, model: str, max_tokens: int, workspace: Workspace,
 ) -> Callable[[dict], dict]:
-    """A coding agent node: runs *agent_cls*, writing its files through *workspace*."""
-    model = settings.coding_model_name
+    """A coding agent node: runs *agent_cls* with *model*, writing its files through *workspace*."""
     retries, backoff = settings.default_retries, settings.default_backoff
 
     def coding_node(state: dict) -> dict:
@@ -199,29 +198,40 @@ def _make_coding_node(
     return coding_node
 
 
-def make_database_node(provider: BaseLLMProvider | str, workspace: Workspace) -> Callable[[dict], dict]:
+def make_database_node(
+    provider: BaseLLMProvider | str, workspace: Workspace, model: str | None = None,
+) -> Callable[[dict], dict]:
     """Database node: runs the DatabaseAgent to generate SQL and schema structures."""
-    return _make_coding_node(DatabaseAgent, provider, settings.db_max_tokens, workspace)
+    model = model or settings.agent_llm("database").model
+    return _make_coding_node(DatabaseAgent, provider, model, settings.db_max_tokens, workspace)
 
 
-def make_backend_node(provider: BaseLLMProvider | str, workspace: Workspace) -> Callable[[dict], dict]:
+def make_backend_node(
+    provider: BaseLLMProvider | str, workspace: Workspace, model: str | None = None,
+) -> Callable[[dict], dict]:
     """Backend node: runs the BackendAgent to generate backend endpoint logic."""
-    return _make_coding_node(BackendAgent, provider, settings.be_max_tokens, workspace)
+    model = model or settings.agent_llm("backend").model
+    return _make_coding_node(BackendAgent, provider, model, settings.be_max_tokens, workspace)
 
 
-def make_frontend_node(provider: BaseLLMProvider | str, workspace: Workspace) -> Callable[[dict], dict]:
+def make_frontend_node(
+    provider: BaseLLMProvider | str, workspace: Workspace, model: str | None = None,
+) -> Callable[[dict], dict]:
     """Frontend node: runs the FrontendAgent to generate user interface components and styling."""
-    return _make_coding_node(FrontendAgent, provider, settings.fe_max_tokens, workspace)
+    model = model or settings.agent_llm("frontend").model
+    return _make_coding_node(FrontendAgent, provider, model, settings.fe_max_tokens, workspace)
 
 
-def make_integration_node(provider: BaseLLMProvider | str, workspace: Workspace) -> Callable[[dict], dict]:
+def make_integration_node(
+    provider: BaseLLMProvider | str, workspace: Workspace, model: str | None = None,
+) -> Callable[[dict], dict]:
     """
     Integration node: runs the IntegrationAgent's static checks over everything
     the coding agents generated, repairs error findings through *workspace*, and
     records the verdict in state.static_checks. Error-level findings flow into
     the state error list. Returns only changed fields as dict.
     """
-    model = settings.model_name
+    model = model or settings.agent_llm("integration").model
     retries, backoff = settings.default_retries, settings.default_backoff
 
     def integration_node(state: dict) -> dict:
@@ -238,12 +248,15 @@ def make_integration_node(provider: BaseLLMProvider | str, workspace: Workspace)
     return integration_node
 
 
-def make_docs_node(provider: BaseLLMProvider | str, workspace: Workspace) -> Callable[[dict], dict]:
+def make_docs_node(
+    provider: BaseLLMProvider | str, workspace: Workspace, model: str | None = None,
+) -> Callable[[dict], dict]:
     """
     Docs node: runs the DocsAgent after Integration, writing the README from
     the final, repaired files through *workspace* with the backend coding prompt.
     """
-    return _make_coding_node(DocsAgent, provider, settings.be_max_tokens, workspace)
+    model = model or settings.agent_llm("docs").model
+    return _make_coding_node(DocsAgent, provider, model, settings.be_max_tokens, workspace)
 
 
 def make_finalize_node(workspace: Workspace) -> Callable[[dict], dict]:
