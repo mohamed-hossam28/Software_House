@@ -267,3 +267,21 @@ def test_headers_are_written_with_the_scenario_and_the_prompt_says_how_to_authen
     system = test.requests[0].system_prompt
     assert "auth_required" in system and "Bearer {token}" in system
     assert "not_testable_by_api" in system
+
+
+def test_duplicate_scenario_names_are_made_unique_when_parsed():
+    output = parse_test_reply(json.dumps(reply(LIST_TODOS, LIST_TODOS, {**LIST_TODOS, "name": "other"}, LIST_TODOS)))
+
+    assert [s.name for s in output.scenarios] == ["list todos", "list todos (2)", "other", "list todos (3)"]
+
+
+def test_accepted_scenarios_have_unique_names_after_fixes(workspace):
+    wrong_twin = {**WRONG_ROUTE, "name": "list todos"}
+    test = ScriptedLLMProvider("test", calls=[reply(LIST_TODOS, wrong_twin, {**LIST_TODOS, "name": "list todos (2)"}),
+                                              LIST_TODOS])
+
+    changes = TestAgent(provider=test, backoff=0, workspace=workspace).run(todo_state("test-agent-unique-names"))
+
+    names = [s["name"] for s in changes["acceptance_scenarios"]]
+    assert len(names) == 3 and len(set(names)) == 3
+    assert names[0] == "list todos"

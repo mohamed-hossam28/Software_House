@@ -134,11 +134,27 @@ def _entries(data: dict[str, Any], key: str) -> list[Any]:
     return value if isinstance(value, list) else [value]
 
 
+def unique_names(scenarios: list[AcceptanceScenario]) -> list[AcceptanceScenario]:
+    """*scenarios* with every name unique: a repeated name gets the first free
+    " (2)", " (3)", ... suffix. Runtime verification keys scenarios by name."""
+    used: set[str] = set()
+    result: list[AcceptanceScenario] = []
+    for scenario in scenarios:
+        name, n = scenario.name, 1
+        while name in used:
+            n += 1
+            name = f"{scenario.name} ({n})"
+        used.add(name)
+        result.append(scenario if name == scenario.name else scenario.model_copy(update={"name": name}))
+    return result
+
+
 def parse_test_reply(raw: str) -> TestAgentOutput:
     """
     The Test agent's reply in the agreed shape, parsed leniently: each scenario and
-    each not_testable_by_api entry is validated on its own; valid ones are kept,
-    and a malformed scenario is recorded as dropped (its parse error, 0 fixes).
+    each not_testable_by_api entry is validated on its own; valid ones are kept
+    (repeated scenario names made unique), and a malformed scenario is recorded
+    as dropped (its parse error, 0 fixes).
     Raises ValueError when the reply is not a JSON object, or when it has entries
     and none of them is valid.
     """
@@ -168,6 +184,7 @@ def parse_test_reply(raw: str) -> TestAgentOutput:
     if invalid and not (output.scenarios or output.not_testable_by_api):
         reasons = "; ".join(d.reason for d in output.dropped) or "no valid not_testable_by_api entry"
         raise ValueError(f"malformed Test agent reply: nothing in it is valid ({reasons})")
+    output.scenarios = unique_names(output.scenarios)
     return output
 
 
@@ -292,6 +309,7 @@ class TestAgent(BaseAgent):
             else:
                 dropped.append(drop)
 
+        accepted = unique_names(accepted)
         ps.acceptance_scenarios = accepted
         ps.not_testable_by_api = list(output.not_testable_by_api)
         ps.dropped_scenarios = dropped

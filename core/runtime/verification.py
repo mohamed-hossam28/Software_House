@@ -197,20 +197,29 @@ def _repair_round(
     Returns the files whose code was rewritten and left runnable (a file whose
     repair left a syntax error is not one), and the scenarios fixed.
 
-    At most MAX_TRIAGED_FAILURES failures get a triage call; the rest count as `code`.
+    At most MAX_TRIAGED_FAILURES failures get a triage call; the rest count as
+    `code`. Scenario failures are triaged first: a Smoke check failure can only
+    be `code` (a `scenario` verdict on one is unclear, so it counts as `code`),
+    so Smoke checks get a triage call only while the cap allows after them.
     """
     problems: dict[str, list[str]] = {}
     records: dict[str, list[TriageRecord]] = {}
     wrong_scenarios: list[tuple[RuntimeFailure, Triage]] = []
-    for index, failure in enumerate(collect_failures(run.checks, run.scenarios)):
+    failures = collect_failures(run.checks, run.scenarios)
+    failures.sort(key=lambda f: f.scenario is None)   # scenarios first; stable within each kind
+    for index, failure in enumerate(failures):
         if index < MAX_TRIAGED_FAILURES:
             triage = repairer.triage(state, failure)
         else:
             triage = Triage(TriageVerdict.CODE, "over the per-round triage limit; counted as code")
+        if triage.verdict == TriageVerdict.SCENARIO and failure.scenario is None:
+            logger.warning("[Runtime] Triage judged Smoke check '%s' a scenario problem; counted as code",
+                           failure.name)
+            triage = Triage(TriageVerdict.CODE, triage.reason, triage.file)
         record = TriageRecord(round=round_no, failure=failure.kind, name=failure.name,
                               verdict=triage.verdict, reason=triage.reason, file=triage.file)
         run.triage.append(record)
-        if triage.verdict == TriageVerdict.SCENARIO and failure.scenario is not None:
+        if triage.verdict == TriageVerdict.SCENARIO:
             wrong_scenarios.append((failure, triage))
             continue
         if triage.verdict != TriageVerdict.CODE:
@@ -259,14 +268,14 @@ def _fix_scenario(
     if index is None:
         logger.warning("[Runtime] Scenario '%s' judged wrong is no longer in the run", name)
         return False
-    original = state.acceptance_scenarios[index]
+    original = candidate = state.acceptance_scenarios[index]
     problem = f"{failure.record()}\nTriage's reason: {triage.reason or '(none given)'}"
     reason = f"still judged wrong by Failure triage: {triage.reason or '(no reason given)'}"
     while run.scenario_fixes.get(name, 0) < MAX_SCENARIO_FIXES:
         fixes = run.scenario_fixes[name] = run.scenario_fixes.get(name, 0) + 1
         logger.info("[Runtime] Repair round %d: fix %d of scenario '%s'", round_no, fixes, name)
         try:
-            fix = repairer.fix_scenario(state, original, problem)
+            fix = repairer.fix_scenario(state, candidate, problem)
             # A fix cannot change the scenario's name or requirement: both are kept.
             fix = fix.model_copy(update={"name": original.name, "requirement": original.requirement})
             violations = _contract_violations(state, fix)
@@ -278,7 +287,8 @@ def _fix_scenario(
             state.acceptance_scenarios[index] = fix
             return True
         logger.warning("[Runtime] Fix %d of scenario '%s' was rejected by the contract validator", fixes, name)
-        problem = render_violations(violations)
+        # The next fix starts from the rejected one and why it was rejected, as TestAgent.validated does.
+        candidate, problem = fix, render_violations(violations)
         reason = f"the Test agent's fix was rejected. {problem}"
     _drop_scenario(state, run, original, reason)
     return False

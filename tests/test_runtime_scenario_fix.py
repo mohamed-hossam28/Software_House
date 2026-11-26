@@ -256,3 +256,77 @@ def test_fixes_are_counted_per_scenario_across_rounds(workspace):
     [dropped] = result.dropped_scenarios
     assert dropped.fixes == 2 and dropped.scenario.steps[0].expect.fields == {"items": ["bread"]}
     assert result.verdict == RuntimeVerdict.PASSED
+
+
+def test_a_retry_after_a_rejected_fix_sends_the_rejected_fix_with_its_violations(workspace):
+    repairer = _Repairer(scenario([], call="GET /nowhere"), scenario([]))
+    sent: list[AcceptanceScenario] = []
+    fix = repairer.fix_scenario
+    repairer.fix_scenario = lambda state, s, failure: (sent.append(s), fix(state, s, failure))[1]
+    ps = state_with(scenario(["milk"]))
+
+    verify(ps, workspace, repairer)
+
+    # The first request carries the original; the retry the rejected fix and why it was rejected.
+    assert sent[0].steps[0].call == "GET /todos" and sent[0].steps[0].expect.fields == {"items": ["milk"]}
+    assert sent[1].steps[0].call == "GET /nowhere"
+    assert "/nowhere" in repairer.fix_requests[1]
+
+
+# ── _repair_round directly ───────────────────────────────────────────────────
+
+def _smoke_failure(check):
+    from core.state import SmokeCheckResult, SmokeCheckStatus
+    return SmokeCheckResult(check=check, status=SmokeCheckStatus.FAILED, message=f"{check} failed")
+
+
+def _scenario_failure(s):
+    from core.acceptance import StepExpectation
+    from core.state import ScenarioFailure, ScenarioRequest, ScenarioResponse, ScenarioResult, ScenarioStatus
+    failure = ScenarioFailure(
+        scenario=s, step=1, request=ScenarioRequest(method="GET", path="/todos"),
+        expected=StepExpectation(status=200), actual=ScenarioResponse(status=200, body={"items": []}))
+    return ScenarioResult(scenario=s.name, requirement=s.requirement, status=ScenarioStatus.FAILED,
+                          failure=failure)
+
+
+class _RecordingRepairer(_Repairer):
+    def __init__(self, *fixes):
+        super().__init__(*fixes)
+        self.triaged_names: list[str] = []
+
+    def triage(self, state, failure):
+        self.triaged_names.append(failure.name)
+        return super().triage(state, failure)
+
+
+def test_a_scenario_verdict_on_a_smoke_check_counts_as_code_and_is_logged(caplog):
+    import logging
+    from core.runtime.verification import _Run, _repair_round
+    repairer = _RecordingRepairer()
+    run = _Run(checks=[_smoke_failure("health")])
+
+    with caplog.at_level(logging.WARNING, logger="core.runtime.verification"):
+        _repair_round(state_with(), repairer, run, 1)
+
+    [record] = run.triage
+    assert record.verdict == TriageVerdict.CODE
+    assert repairer.fix_requests == []
+    assert "health" in caplog.text and "code" in caplog.text
+
+
+def test_scenario_failures_are_triaged_before_smoke_checks_take_the_triage_cap(monkeypatch):
+    from core.runtime import verification
+    monkeypatch.setattr(verification, "MAX_TRIAGED_FAILURES", 2)
+    a, b = scenario(["milk"], name="a"), scenario(["milk"], name="b")
+    ps = state_with(a, b)
+    repairer = _RecordingRepairer(scenario([]), scenario([]))
+    run = verification._Run(checks=[_smoke_failure("contract_routes"), _smoke_failure("browser")],
+                            scenarios=[_scenario_failure(a), _scenario_failure(b)])
+
+    verification._repair_round(ps, repairer, run, 1)
+
+    assert repairer.triaged_names == ["a", "b"]
+    verdicts = {r.name: r.verdict for r in run.triage}
+    assert verdicts == {"a": TriageVerdict.SCENARIO, "b": TriageVerdict.SCENARIO,
+                        "contract_routes": TriageVerdict.CODE, "browser": TriageVerdict.CODE}
