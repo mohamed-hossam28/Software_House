@@ -21,7 +21,7 @@ from agents.backend import BackendAgent
 from agents.frontend import FrontendAgent
 from agents.integration import IntegrationAgent
 from agents.docs import DocsAgent
-from agents.test import TestAgent
+from agents.test import TestAgent, write_acceptance_tests
 
 # Import core state and statuses
 from core.state import (
@@ -323,6 +323,8 @@ def make_runtime_node(
     triage_model: str | None = None,
     repair_provider: BaseLLMProvider | str | None = None,
     repair_model: str | None = None,
+    test_provider: BaseLLMProvider | str | None = None,
+    test_model: str | None = None,
 ) -> Callable[[dict], dict]:
     """
     Runtime verification node: starts the generated app through *runner*
@@ -332,9 +334,12 @@ def make_runtime_node(
     runtime result in state.runtime.
 
     With a *repair_provider* (the Integration agent's), each failure goes to
-    Failure triage on *triage_provider* (none: every failure counts as `code`)
-    and the `code` ones to Integration's repair-by-owner path, for up to 3
-    rounds. The runner is always stopped. Never fails the run.
+    Failure triage on *triage_provider* (none: every failure counts as `code`),
+    the `code` ones to Integration's repair-by-owner path and the `scenario`
+    ones to the Test agent on *test_provider* (none: the scenario cannot be
+    fixed and is dropped), for up to 3 rounds. Fixed or dropped scenarios are
+    re-written to the acceptance-tests folder. The runner is always stopped.
+    Never fails the run.
     """
     import core.runtime
     from core.runtime import verify_runtime
@@ -370,7 +375,15 @@ def make_runtime_node(
                 retries=retries, backoff=backoff if backoff is not None else 2.0,
                 temperature=0.0, workspace=workspace,
             )
-        return RuntimeRepairer(integration, triage)
+        test = None
+        if test_provider is not None:
+            test = TestAgent(
+                provider=test_provider, model=_model_for("test", test_provider, test_model),
+                max_tokens=settings.default_max_tokens or 8192,
+                retries=retries, backoff=backoff if backoff is not None else 2.0,
+                temperature=0.0, workspace=workspace,
+            )
+        return RuntimeRepairer(integration, triage, test)
 
     def runtime_node(state: dict) -> dict:
         logger.info("[GraphNode] Running Runtime verification (mode=%s)...", mode)
@@ -388,6 +401,9 @@ def make_runtime_node(
                 ps, workspace, app_runner, mode=mode, startup_timeout=startup_timeout,
                 browser_probe=browser_probe, repairer=repairer(),
             )
+            if (ps.acceptance_scenarios != before.acceptance_scenarios
+                    or ps.dropped_scenarios != before.dropped_scenarios):
+                write_acceptance_tests(ps, workspace)   # scenarios fixed or dropped by runtime repair
             verdict = ps.runtime.verdict.value
             if verdict == "failed":
                 failures = [f"{c.check}: {c.message}" for c in ps.runtime.smoke_checks if c.status.value == "failed"]
