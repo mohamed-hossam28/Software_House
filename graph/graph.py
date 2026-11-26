@@ -111,11 +111,13 @@ def build_graph(
     workflow.add_node("frontend", make_frontend_node(providers.frontend, workspace, providers.model_for("frontend")))
     workflow.add_node("test", make_test_node(providers.test, workspace, providers.model_for("test")))
     workflow.add_node("integration", make_integration_node(providers.integration, workspace, providers.model_for("integration")))
-    # Runtime failures go to Failure triage, then to Integration's repair-by-owner path.
+    # Runtime failures go to Failure triage, then to Integration's repair-by-owner path
+    # (`code`) or back to the Test agent (`scenario`).
     workflow.add_node("runtime", make_runtime_node(
         workspace, app_runner, browser_probe=browser_probe,
         triage_provider=providers.triage, triage_model=providers.model_for("triage") if providers.triage else None,
         repair_provider=providers.integration, repair_model=providers.model_for("integration"),
+        test_provider=providers.test, test_model=providers.model_for("test"),
     ))
     workflow.add_node("docs", make_docs_node(providers.docs, workspace, providers.model_for("docs")))
     workflow.add_node("finalize", make_finalize_node(workspace))

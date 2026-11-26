@@ -8,11 +8,20 @@ order (core/runtime/scenario_runner.py); each failed one carries a failure recor
 Each failure then goes to Failure triage, and the `code` ones to repair by the
 owner of the file the routing rules pick (core/runtime/repair.py); the repaired
 files pass the static checks again, the app restarts and is verified again, for
-at most MAX_RUNTIME_REPAIR_ROUNDS rounds. A round in which nothing was
-rewritten ends the loop. `scenario` verdicts are recorded in RuntimeResult.triage.
+at most MAX_RUNTIME_REPAIR_ROUNDS rounds.
 
-Verdicts: `passed` when every Smoke check and scenario passes; `repaired` when
-they all pass after at least one repair round; `failed` when one still fails or
+A `scenario` verdict sends the scenario, its failure record and triage's reason
+to the Test agent's fix entry point instead; the code is not touched. The fixed
+scenario must pass the contract validator (a fix that does not counts as a
+failed one) and replaces the original in state, keeping its name and
+requirement. Fixes are counted per scenario across rounds: one still judged
+wrong after MAX_SCENARIO_FIXES fixes is dropped, removed from the run and listed
+in RuntimeResult.dropped_scenarios. Scenario fixes share the round limit with
+code repairs; a round in which no file was rewritten and no scenario fixed ends
+the loop. Every verdict is recorded in RuntimeResult.triage.
+
+Verdicts: `passed` when every Smoke check and scenario passes and no code was
+repaired; `repaired` when they all pass after code was repaired; `failed` when one still fails or
 the app cannot be started; `skipped` (with its reason) when RUNTIME_VERIFICATION
 is off or the runner cannot run anything.
 """
@@ -21,10 +30,13 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 
+from core.acceptance import (
+    MAX_SCENARIO_FIXES, AcceptanceScenario, DroppedScenario, render_violations, validate_scenario,
+)
 from core.runtime.browser import BrowserProbe, default_browser_probe
 from core.runtime.coverage import scenario_coverage
 from core.runtime.repair import (
-    MAX_RUNTIME_REPAIR_ROUNDS, MAX_TRIAGED_FAILURES, Repairer, RepairResult, Triage,
+    MAX_RUNTIME_REPAIR_ROUNDS, MAX_TRIAGED_FAILURES, Repairer, RepairResult, RuntimeFailure, Triage,
     collect_failures, repair_targets,
 )
 from core.runtime.runner import AppRunner, RunnerUnavailable, RunSpec, StartFailed
@@ -71,7 +83,8 @@ def verify_runtime(
     *state* is the run so far: the contract and Acceptance scenarios later steps
     check against. *browser_probe* loads the app's page for the browser Smoke
     check (default: headless Chromium on the host). With a *repairer*, every
-    failure goes to Failure triage and the `code` ones to repair, then the app
+    failure goes to Failure triage, the `code` ones to repair and the `scenario`
+    ones to the Test agent (fixed or dropped in *state*), then the app
     restarts and is verified again, for at most *max_rounds* rounds. Never
     raises; the runner is stopped on every path once started.
     """
@@ -97,11 +110,11 @@ def verify_runtime(
         # scenarios, so its log (with the traceback) goes to repair first.
         while repairer is not None and run.rounds < max_rounds and run.failed():
             try:
-                changed = _repair_round(state, repairer, run, run.rounds + 1)
+                changed, fixed = _repair_round(state, repairer, run, run.rounds + 1)
             except Exception:  # triage or routing broke: the last pass's results stand
                 logger.exception("[Runtime] Repair round %d failed; repairing stops", run.rounds + 1)
                 break
-            if not changed:       # nothing was rewritten: another pass would see the same app
+            if not changed and not fixed:   # nothing rewritten or fixed: another pass would see the same
                 break
             run.rounds += 1
             run.repaired_files = list(dict.fromkeys([*run.repaired_files, *changed]))
@@ -136,6 +149,7 @@ class _Run:
     rounds: int = 0
     repaired_files: list[str] = field(default_factory=list)
     triage: list[TriageRecord] = field(default_factory=list)
+    scenario_fixes: dict[str, int] = field(default_factory=dict)   # scenario name -> fixes so far
 
     def failed(self) -> bool:
         return (any(check.status == SmokeCheckStatus.FAILED for check in self.checks)
@@ -175,16 +189,19 @@ def _verify_pass(
         ))
 
 
-def _repair_round(state: ProjectState, repairer: Repairer, run: _Run, round_no: int) -> list[str]:
-    """Triage every failure of the latest pass and repair the `code` ones, one
-    repair call per target file. Returns the files whose code was rewritten and
-    left runnable (a file whose repair left a syntax error is not one).
+def _repair_round(
+    state: ProjectState, repairer: Repairer, run: _Run, round_no: int,
+) -> tuple[list[str], list[str]]:
+    """Triage every failure of the latest pass, repair the `code` ones (one
+    repair call per target file) and send the `scenario` ones to the Test agent.
+    Returns the files whose code was rewritten and left runnable (a file whose
+    repair left a syntax error is not one), and the scenarios fixed.
 
-    At most MAX_TRIAGED_FAILURES failures get a triage call; the rest count as
-    `code`. `scenario` verdicts are recorded in run.triage and not acted on here.
+    At most MAX_TRIAGED_FAILURES failures get a triage call; the rest count as `code`.
     """
     problems: dict[str, list[str]] = {}
     records: dict[str, list[TriageRecord]] = {}
+    wrong_scenarios: list[tuple[RuntimeFailure, Triage]] = []
     for index, failure in enumerate(collect_failures(run.checks, run.scenarios)):
         if index < MAX_TRIAGED_FAILURES:
             triage = repairer.triage(state, failure)
@@ -193,6 +210,9 @@ def _repair_round(state: ProjectState, repairer: Repairer, run: _Run, round_no: 
         record = TriageRecord(round=round_no, failure=failure.kind, name=failure.name,
                               verdict=triage.verdict, reason=triage.reason, file=triage.file)
         run.triage.append(record)
+        if triage.verdict == TriageVerdict.SCENARIO and failure.scenario is not None:
+            wrong_scenarios.append((failure, triage))
+            continue
         if triage.verdict != TriageVerdict.CODE:
             continue
         record.targets = repair_targets(state, failure, triage)
@@ -220,7 +240,66 @@ def _repair_round(state: ProjectState, repairer: Repairer, run: _Run, round_no: 
             changed.append(target)
         elif result.rewritten:
             logger.warning("[Runtime] %s still has a syntax error after repair; not restarting for it", target)
-    return changed
+
+    fixed = [failure.name for failure, triage in wrong_scenarios
+             if _fix_scenario(state, repairer, run, failure, triage, round_no)]
+    return changed, fixed
+
+
+def _fix_scenario(
+    state: ProjectState, repairer: Repairer, run: _Run, failure: RuntimeFailure, triage: Triage, round_no: int,
+) -> bool:
+    """Send a scenario triaged as wrong to the Test agent's fix entry point until
+    a fix passes the contract validator, at most MAX_SCENARIO_FIXES fixes over
+    the whole run; a scenario judged wrong with its fixes used up is dropped.
+    Returns True when the scenario was replaced by a valid fix. A fix that
+    raises or breaks the contract counts as a failed fix. The code is never touched."""
+    name = failure.name
+    index = next((i for i, s in enumerate(state.acceptance_scenarios) if s.name == name), None)
+    if index is None:
+        logger.warning("[Runtime] Scenario '%s' judged wrong is no longer in the run", name)
+        return False
+    original = state.acceptance_scenarios[index]
+    problem = f"{failure.record()}\nTriage's reason: {triage.reason or '(none given)'}"
+    reason = f"still judged wrong by Failure triage: {triage.reason or '(no reason given)'}"
+    while run.scenario_fixes.get(name, 0) < MAX_SCENARIO_FIXES:
+        fixes = run.scenario_fixes[name] = run.scenario_fixes.get(name, 0) + 1
+        logger.info("[Runtime] Repair round %d: fix %d of scenario '%s'", round_no, fixes, name)
+        try:
+            fix = repairer.fix_scenario(state, original, problem)
+            # A fix cannot change the scenario's name or requirement: both are kept.
+            fix = fix.model_copy(update={"name": original.name, "requirement": original.requirement})
+            violations = _contract_violations(state, fix)
+        except Exception as exc:  # a fix must never fail the run
+            logger.warning("[Runtime] Fix %d of scenario '%s' failed: %s", fixes, name, exc)
+            reason = f"the Test agent's fix failed: {exc}"
+            continue
+        if not violations:
+            state.acceptance_scenarios[index] = fix
+            return True
+        logger.warning("[Runtime] Fix %d of scenario '%s' was rejected by the contract validator", fixes, name)
+        problem = render_violations(violations)
+        reason = f"the Test agent's fix was rejected. {problem}"
+    _drop_scenario(state, run, original, reason)
+    return False
+
+
+def _contract_violations(state: ProjectState, scenario: AcceptanceScenario) -> list:
+    """The contract validator's violations of *scenario*, checked as the Test agent checks its own."""
+    from agents.test import requirement_ids  # the Test agent owns the numbering
+    known_ids = list(requirement_ids(state.requirements)) or None   # no requirements: nothing to check
+    return validate_scenario(scenario, state.architecture.api_contracts, known_ids)
+
+
+def _drop_scenario(state: ProjectState, run: _Run, scenario: AcceptanceScenario, reason: str) -> None:
+    """Drop *scenario* from the run: out of state's scenarios and the latest pass's
+    results, into state.dropped_scenarios with *reason* and its fix count."""
+    fixes = run.scenario_fixes.get(scenario.name, 0)
+    logger.warning("[Runtime] Dropped scenario '%s' after %d fixes: %s", scenario.name, fixes, reason)
+    state.acceptance_scenarios = [s for s in state.acceptance_scenarios if s.name != scenario.name]
+    run.scenarios = [r for r in run.scenarios if r.scenario != scenario.name]
+    state.dropped_scenarios = [*state.dropped_scenarios,
+                               DroppedScenario(scenario=scenario, reason=reason, fixes=fixes)]
 
 
 def _start_failed(exc: StartFailed, runner: AppRunner) -> SmokeCheckResult:
@@ -240,7 +319,7 @@ def _verdict(state: ProjectState, run: _Run) -> RuntimeResult:
     if run.failed():
         verdict = RuntimeVerdict.FAILED
     else:
-        verdict = RuntimeVerdict.REPAIRED if run.rounds else RuntimeVerdict.PASSED
+        verdict = RuntimeVerdict.REPAIRED if run.repaired_files else RuntimeVerdict.PASSED
     return RuntimeResult(
         verdict=verdict,
         skip_reason="",

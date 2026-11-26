@@ -156,7 +156,8 @@ def test_an_unfixable_failure_fails_after_three_rounds_and_docs_and_finalize_sti
     assert read_json(tmp_path, "run_summary.json")["status"] == "completed_with_failures"
 
 
-def test_a_scenario_verdict_is_recorded_and_not_repaired(workspace):
+def test_a_scenario_verdict_is_recorded_and_the_code_is_not_repaired(workspace):
+    # The Test agent has no fix reply: both fixes fail, so the scenario is dropped (tests/test_runtime_scenario_fix.py).
     providers = providers_for(triage=[{"verdict": "scenario", "reason": "the contract says itemz"}])
 
     _, final = run(workspace, providers, FakeAppRunner(), "repair-scenario")
@@ -164,8 +165,9 @@ def test_a_scenario_verdict_is_recorded_and_not_repaired(workspace):
     [record] = final.runtime.triage
     assert record.verdict == TriageVerdict.SCENARIO and record.reason == "the contract says itemz"
     assert record.targets == []
-    assert providers.integration.requests == []
-    assert final.runtime.verdict == RuntimeVerdict.FAILED and final.runtime.repair_rounds == 0
+    assert providers.integration.requests == [] and final.runtime.repaired_files == []
+    assert final.runtime.repair_rounds == 0
+    assert [(d.scenario.name, d.fixes) for d in final.runtime.dropped_scenarios] == [("list todos", 2)]
 
 
 def test_a_repair_that_leaves_a_static_error_is_repaired_again_before_the_restart(workspace, tmp_path):

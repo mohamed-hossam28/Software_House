@@ -26,6 +26,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Iterable, Protocol
 
+from core.acceptance import AcceptanceScenario
 from core.state import (
     APIContract,
     ProjectState,
@@ -156,7 +157,8 @@ def collect_failures(checks: Iterable[SmokeCheckResult], scenarios: Iterable[Sce
 
 
 class Repairer(Protocol):
-    """The LLM half of runtime repair: Failure triage and the repair of one file."""
+    """The LLM half of runtime repair: Failure triage, the repair of one file and
+    the fix of one scenario."""
 
     def triage(self, state: ProjectState, failure: RuntimeFailure) -> Triage:
         """Judge *failure*: is the code or the scenario wrong? Never raises; unclear is `code`."""
@@ -165,6 +167,12 @@ class Repairer(Protocol):
     def repair(self, state: ProjectState, filepath: str, problem: str) -> RepairResult:
         """Repair *filepath* for *problem* (failure records plus triage's reasons) through the
         owner repair path, re-running the static checks on it, and say what came of it."""
+        ...
+
+    def fix_scenario(self, state: ProjectState, scenario: AcceptanceScenario, failure: str) -> AcceptanceScenario:
+        """The Test agent's fix of *scenario*, triaged as wrong, given *failure* (its failure
+        record plus triage's reason, or the contract validator's verdict on the last fix).
+        May raise; Runtime verification counts that as a failed fix."""
         ...
 
 

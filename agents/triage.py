@@ -16,7 +16,8 @@ import logging
 
 from agents.base import BaseAgent
 from agents.integration import IntegrationAgent
-from agents.test import requirement_ids
+from agents.test import TestAgent, requirement_ids
+from core.acceptance import AcceptanceScenario
 from core.runtime.repair import RepairResult, RuntimeFailure, Triage, contract_entries_for
 from core.state import ProjectState, TriageVerdict
 
@@ -96,11 +97,14 @@ class TriageAgent(BaseAgent):
 class RuntimeRepairer:
     """The Repairer Runtime verification is handed: Failure triage through *triage*
     (None: no triage call, every failure counts as `code`), repair through
-    Integration's repair-by-owner path in *integration*."""
+    Integration's repair-by-owner path in *integration*, and scenario fixes
+    through the Test agent's fix entry point in *test* (None: a fix fails)."""
 
-    def __init__(self, integration: IntegrationAgent, triage: TriageAgent | None = None):
+    def __init__(self, integration: IntegrationAgent, triage: TriageAgent | None = None,
+                 test: TestAgent | None = None):
         self.integration = integration
         self.triage_agent = triage
+        self.test_agent = test
 
     def triage(self, state: ProjectState, failure: RuntimeFailure) -> Triage:
         if self.triage_agent is None:
@@ -109,3 +113,8 @@ class RuntimeRepairer:
 
     def repair(self, state: ProjectState, filepath: str, problem: str) -> RepairResult:
         return self.integration.repair_runtime_failure(state, filepath, problem)
+
+    def fix_scenario(self, state: ProjectState, scenario: AcceptanceScenario, failure: str) -> AcceptanceScenario:
+        if self.test_agent is None:
+            raise ValueError("no Test agent provider to fix the scenario")
+        return self.test_agent.fix_scenario(state, scenario, failure)
