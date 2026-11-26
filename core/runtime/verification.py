@@ -236,7 +236,7 @@ def _verdict(state: ProjectState, run: _Run) -> RuntimeResult:
         coverage = scenario_coverage(state, state.acceptance_scenarios, run.scenarios)
     except Exception as exc:  # reporting coverage must never fail the run
         logger.warning("[Runtime] Coverage failed: %s", exc)
-        coverage = {}
+        coverage = {"coverage_error": f"{type(exc).__name__}: {exc}"}   # the report says why
     if run.failed():
         verdict = RuntimeVerdict.FAILED
     else:

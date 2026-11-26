@@ -183,3 +183,33 @@ def test_an_error_status_the_contract_entry_does_not_list_is_flagged():
 def test_a_validation_error_and_errors_of_an_entry_listing_none_are_always_allowed():
     assert validate_scenario(scenario(step("PATCH /todos/999999", 422)), CONTRACTS) == []
     assert validate_scenario(scenario(step("GET /todos/count", 500)), CONTRACTS) == []
+
+
+def test_a_body_string_that_is_exactly_an_unsaved_placeholder_is_flagged():
+    sc = scenario(
+        step("PATCH /todos/1", 200, body={"completed": True, "parent": "{todo_id}"}),
+    )
+
+    [violation] = validate_scenario(sc, CONTRACTS)
+
+    assert violation.kind == "unsaved_placeholder" and "{todo_id}" in violation.message
+
+
+def test_braces_inside_a_longer_body_string_and_saved_whole_placeholders_are_not_flagged():
+    sc = scenario(
+        step("POST /todos", 201, body={"title": "a {literal} title"}, save={"todo_id": "id"}),
+        step("PATCH /todos/{todo_id}", 200, body={"completed": True, "items": ["{todo_id}"]}),
+    )
+
+    assert validate_scenario(sc, CONTRACTS) == []
+
+
+def test_requirement_ids_live_in_core_and_the_test_agent_reuses_them():
+    import agents.test
+    from core.acceptance import requirement_ids
+    from core.state import SRSData
+
+    srs = SRSData(functional_requirements=["a", "b"], non_functional_requirements=["c"])
+
+    assert requirement_ids(srs) == {"FR-001": "a", "FR-002": "b", "NFR-001": "c"}
+    assert agents.test.requirement_ids is requirement_ids

@@ -4,7 +4,12 @@ Smoke checks: deterministic, LLM-free checks against the running app.
 The health Smoke check runs first and gates everything else: an app that does
 not answer `GET /health` within the startup timeout has not come up. Once it is
 up, the contract-routes check compares the API contract with the app's published
-route list, and the frontend-assets check loads `/` and every asset it links.
+route list (GET /health aside: the health check proves it, and it may be left out
+of the schema), and the frontend-assets check loads `/` and every asset the page
+loads (scripts, stylesheets, icons, images, media, frames; not plain links).
+
+No request passes its own timeout (Starlette's TestClient deprecates that): the
+app runner's client carries it.
 
 A failing check lists each failing route or asset in `failures`; with the app's
 log (attached by the caller) that is the failure record runtime repair consumes.
@@ -12,6 +17,7 @@ log (attached by the caller) that is the failure record runtime repair consumes.
 from __future__ import annotations
 
 import time
+from html.parser import HTMLParser
 from typing import Any, Callable
 from urllib.parse import urljoin
 
@@ -19,7 +25,7 @@ import httpx
 
 from core.runtime.browser import BrowserProbe, BrowserUnavailable
 from core.state import SmokeCheckFailure, SmokeCheckResult, SmokeCheckStatus
-from core.static_checks.html_checker import local_links
+from core.static_checks.html_checker import _is_local
 from core.static_checks.http_paths import PATH_SLOT, PathShape, contract_entries, normalize_path, path_shape
 
 HEALTH_PATH = "/health"
@@ -35,8 +41,16 @@ HEALTH_REQUEST_TIMEOUT = 5.0
 #: The published route list of the FastAPI template.
 ROUTE_LIST_PATH = "/openapi.json"
 
-#: Seconds one route-list or asset request may take.
+#: Seconds one route-list or asset request may take: also carried by the app
+#: runner's client, not passed per request.
 REQUEST_TIMEOUT = 10.0
+
+#: <link rel> values whose href the browser loads.
+_LOADED_LINK_RELS = frozenset({"stylesheet", "icon", "shortcut", "apple-touch-icon", "preload",
+                               "modulepreload", "manifest"})
+
+#: Tags whose src the browser loads.
+_LOADED_SRC_TAGS = frozenset({"script", "img", "source", "audio", "video", "iframe", "embed", "track"})
 
 _HTTP_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE"})
 
@@ -79,14 +93,15 @@ def contract_routes_check(client: httpx.Client, architecture: Any) -> SmokeCheck
     contract segment: `GET /todos/{todo_id}` does not provide `GET /todos/count`.
     """
     check = "contract_routes"
-    entries = contract_entries(architecture)
+    entries = [(m, p, shape) for m, p, shape in contract_entries(architecture)
+               if not (m == "GET" and p == HEALTH_PATH)]   # the health check proves it
     if not entries:
         return SmokeCheckResult(check=check, status=SmokeCheckStatus.SKIPPED,
                                 message="the API contract has no routes")
     status: int | None = None
     published = None
     try:
-        response = client.get(ROUTE_LIST_PATH, timeout=REQUEST_TIMEOUT)
+        response = client.get(ROUTE_LIST_PATH)
         status, seen = response.status_code, f"returned {response.status_code}"
         if status == 200:
             published = _route_list(response.json())
@@ -116,10 +131,10 @@ def contract_routes_check(client: httpx.Client, architecture: Any) -> SmokeCheck
 
 
 def frontend_assets_check(client: httpx.Client) -> SmokeCheckResult:
-    """`/` must serve HTML, and every local asset it links must return 200."""
+    """`/` must serve HTML, and every local asset it loads must end in 200 (redirects followed)."""
     check = "frontend_assets"
     try:
-        page = client.get("/", timeout=REQUEST_TIMEOUT)
+        page = client.get("/")
     except httpx.HTTPError as exc:
         reason = f"GET / failed: {type(exc).__name__}: {exc}"
         return _assets_failed([SmokeCheckFailure(method="GET", path="/", reason=reason)], reason)
@@ -129,11 +144,11 @@ def frontend_assets_check(client: httpx.Client) -> SmokeCheckResult:
         return _assets_failed([SmokeCheckFailure(method="GET", path="/", status=page.status_code, reason=reason)],
                               reason)
 
-    assets = list(dict.fromkeys(urljoin("/", link.split("#", 1)[0]) for link in local_links(page.text)))
+    assets = list(dict.fromkeys(urljoin("/", link.split("#", 1)[0]) for link in loaded_assets(page.text)))
     failures: list[SmokeCheckFailure] = []
     for asset in assets:
         try:
-            status = client.get(asset, timeout=REQUEST_TIMEOUT).status_code
+            status = client.get(asset, follow_redirects=True).status_code
             if status == 200:
                 continue
             reason = f"GET {asset} returned {status}"
@@ -146,6 +161,34 @@ def frontend_assets_check(client: httpx.Client) -> SmokeCheckResult:
         return _assets_failed(failures, f"{len(failures)} of {len(assets)} assets linked from / failed: {listed}")
     return SmokeCheckResult(check=check, status=SmokeCheckStatus.PASSED,
                             message=f"GET / served HTML and all {len(assets)} linked assets returned 200")
+
+
+class _AssetCollector(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.assets: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        values = {name: (value or "").strip() for name, value in attrs}
+        if tag == "link":
+            rels = set(values.get("rel", "").lower().split())
+            if rels & _LOADED_LINK_RELS and values.get("href"):
+                self.assets.append(values["href"])
+        elif tag in _LOADED_SRC_TAGS and values.get("src"):
+            self.assets.append(values["src"])
+
+    handle_startendtag = handle_starttag
+
+
+def loaded_assets(html: str) -> list[str]:
+    """Every local asset URL the browser loads for *html*, in document order; [] for malformed markup."""
+    collector = _AssetCollector()
+    try:
+        collector.feed(html)
+        collector.close()
+    except Exception:
+        return []
+    return [link for link in collector.assets if _is_local(link)]
 
 
 def _assets_failed(failures: list[SmokeCheckFailure], message: str) -> SmokeCheckResult:

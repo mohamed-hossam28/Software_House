@@ -79,7 +79,7 @@ def test_a_failed_scenario_fails_the_verdict_with_its_failure_record_in_the_repo
     failure = read_json(tmp_path, "runtime_report.json")["scenario_results"][1]["failure"]
     assert failure["scenario"]["name"] == "create on list"
     assert failure["step"] == 1
-    assert failure["request"] == {"method": "GET", "path": "/api/todos", "body": None}
+    assert failure["request"] == {"method": "GET", "path": "/api/todos", "body": None, "headers": {}}
     assert failure["expected"] == {"status": 200, "fields": {"items": ["milk"]}}
     assert failure["actual"]["status"] == 200 and failure["actual"]["body"] == {"items": []}
     assert "Application startup complete." in failure["log"]
@@ -181,3 +181,55 @@ def test_coverage_reports_routes_with_error_cases_uncovered_items_and_dropped_sc
         "POST /todos -> 422", "GET /todos/{todo_id} -> 200", "DELETE /todos/{todo_id} -> 204",
     ]
     assert coverage["not_testable_by_api"] == [{"requirement": "FR-003", "reason": "visual only"}]
+
+
+def test_a_route_case_is_proven_only_when_a_covering_scenario_passed():
+    from core.runtime.coverage import scenario_coverage
+    from core.state import ScenarioResult, ScenarioStatus
+
+    ps = ProjectState(project_id="proven")
+    ps.requirements.functional_requirements = ["Create todos"]
+    ps.architecture.api_contracts = [
+        APIContract(method="POST", path="/todos", success_status=201,
+                    errors=[APIErrorCase(status=422, condition="title missing")]),
+        APIContract(method="GET", path="/todos"),
+    ]
+    scenarios = [
+        AcceptanceScenario(name="create", requirement="FR-001", steps=[
+            {"call": "POST /todos", "body": {"title": "milk"}, "expect": {"status": 201}}]),
+        AcceptanceScenario(name="reject", requirement="FR-001", steps=[
+            {"call": "POST /todos", "body": {}, "expect": {"status": 422}}]),
+    ]
+    results = [
+        ScenarioResult(scenario="create", requirement="FR-001", status=ScenarioStatus.PASSED),
+        ScenarioResult(scenario="reject", requirement="FR-001", status=ScenarioStatus.FAILED),
+    ]
+
+    coverage = scenario_coverage(ps, scenarios, results)
+
+    routes = {r["route"]: r for r in coverage["routes"]}
+    assert [(c["status"], c["covered"], c["proven"]) for c in routes["POST /todos"]["cases"]] == [
+        (201, True, True), (422, True, False),
+    ]
+    assert [(c["covered"], c["proven"]) for c in routes["GET /todos"]["cases"]] == [(False, False)]
+
+
+def test_a_coverage_error_is_recorded_in_the_report_instead_of_an_empty_coverage(workspace, monkeypatch):
+    import httpx
+
+    import core.runtime.verification as verification
+
+    def broken(*args, **kwargs):
+        raise ValueError("coverage exploded")
+
+    monkeypatch.setattr(verification, "scenario_coverage", broken)
+
+    def handler(request):
+        if request.url.path == "/openapi.json":
+            return httpx.Response(200, json={"paths": {}})
+        return httpx.Response(200, json={"status": "ok"})
+
+    result = verify_runtime(ProjectState(project_id="cov-error"), workspace, _UpApp(handler),
+                            mode="docker", startup_timeout=1)
+
+    assert result.coverage == {"coverage_error": "ValueError: coverage exploded"}

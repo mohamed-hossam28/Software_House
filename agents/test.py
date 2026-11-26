@@ -34,10 +34,11 @@ from core.acceptance import (
     NotTestableRequirement,
     TestAgentOutput,
     render_violations,
+    requirement_ids,
     validate_scenario,
 )
 from core.entity_contract import render_entity_contract
-from core.state import ProjectState, SRSData
+from core.state import ProjectState
 from core.workspace import Workspace
 
 logger = logging.getLogger(__name__)
@@ -87,13 +88,6 @@ Rules:
   If the contract offers no way to authenticate, put the affected requirements in
   "not_testable_by_api" with that reason instead.
 """
-
-
-def requirement_ids(srs: SRSData) -> dict[str, str]:
-    """The requirements by id: functional FR-001..., then non-functional NFR-001..."""
-    ids = {f"FR-{i:03d}": text for i, text in enumerate(srs.functional_requirements, start=1)}
-    ids.update({f"NFR-{i:03d}": text for i, text in enumerate(srs.non_functional_requirements, start=1)})
-    return ids
 
 
 def build_inputs(ps: ProjectState) -> str:

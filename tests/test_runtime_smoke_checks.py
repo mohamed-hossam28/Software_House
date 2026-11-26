@@ -197,3 +197,102 @@ def test_results_are_listed_in_order(workspace, order):
     result = verify(workspace, contract("GET /todos"))
 
     assert tuple(c.check for c in result.smoke_checks) == order
+
+
+# ── Direct checks: health route, loaded assets, redirects, timeouts ─────────
+
+
+def _mock_client(handler):
+    import httpx
+
+    return httpx.Client(base_url="http://app", transport=httpx.MockTransport(handler))
+
+
+def test_get_health_is_left_out_of_the_contract_routes_comparison():
+    import httpx
+
+    from core.runtime.smoke_checks import contract_routes_check
+
+    def handler(request):  # /health is include_in_schema=False: not in the route list
+        return httpx.Response(200, json={"paths": {"/todos": {"get": {}}}})
+
+    result = contract_routes_check(_mock_client(handler), contract("GET /health", "GET /todos").architecture)
+
+    assert result.status == SmokeCheckStatus.PASSED, result.message
+    assert "1 contract routes" in result.message
+
+
+def test_only_assets_the_page_loads_are_probed_and_redirects_to_200_pass():
+    import httpx
+
+    from core.runtime.smoke_checks import frontend_assets_check
+
+    page = (
+        "<html><head>"
+        "<link rel='stylesheet' href='/s.css'><link rel='canonical' href='/canonical'>"
+        "<link rel='icon' href='/favicon.ico'><link rel='modulepreload' href='/m.js'>"
+        "<link rel='manifest' href='/app.webmanifest'>"
+        "</head><body><a href='/about'>about</a><img src='/i.png'>"
+        "<video src='/v.mp4'></video><iframe src='/frame.html'></iframe>"
+        "<script src='/old.js'></script></body></html>"
+    )
+    seen = []
+
+    def handler(request):
+        seen.append(request.url.path)
+        if request.url.path == "/":
+            return httpx.Response(200, html=page)
+        if request.url.path == "/old.js":
+            return httpx.Response(302, headers={"location": "/new.js"})
+        return httpx.Response(200, text="x")
+
+    result = frontend_assets_check(_mock_client(handler))
+
+    assert result.status == SmokeCheckStatus.PASSED, result.message
+    assert "/about" not in seen and "/canonical" not in seen
+    assert seen == ["/", "/s.css", "/favicon.ico", "/m.js", "/app.webmanifest", "/i.png", "/v.mp4",
+                    "/frame.html", "/old.js", "/new.js"]
+
+
+def test_the_checks_pass_no_per_request_timeout_to_the_test_client(workspace):
+    import warnings
+
+    from starlette.testclient import TestClient
+
+    from core.runtime.scenario_runner import run_scenarios
+    from core.runtime.smoke_checks import contract_routes_check, frontend_assets_check
+    from core.acceptance import AcceptanceScenario
+    from fastapi import FastAPI
+    from fastapi.responses import HTMLResponse
+
+    app = FastAPI()
+    app.get("/todos")(lambda: [])
+    app.get("/", response_class=HTMLResponse)(lambda: "<html><script src='/todos'></script></html>")
+    client = TestClient(app)
+    scenario = AcceptanceScenario(name="list", requirement="FR-001",
+                                  steps=[{"call": "GET /todos", "expect": {"status": 200}}])
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        assert contract_routes_check(client, contract("GET /todos").architecture).status == SmokeCheckStatus.PASSED
+        assert frontend_assets_check(client).status == SmokeCheckStatus.PASSED
+        [result] = run_scenarios([scenario], client)
+    assert result.failure is None
+
+
+def test_the_runtime_report_carries_each_smoke_checks_structured_failures():
+    from agents.utils import runtime_snapshot
+    from core.state import RuntimeResult, SmokeCheckFailure, SmokeCheckResult
+
+    state = ProjectState(project_id="report")
+    state.runtime = RuntimeResult(verdict=RuntimeVerdict.FAILED, smoke_checks=[SmokeCheckResult(
+        check="health", status=SmokeCheckStatus.FAILED, message="install failed",
+        failures=[SmokeCheckFailure(method="GET", path="/x", status=404, reason="missing")],
+        failure_kind="install", failure_files=["output/backend/requirements.txt"],
+    )])
+
+    [snap] = runtime_snapshot(state)["smoke_checks"]
+
+    assert snap["failures"] == [{"method": "GET", "path": "/x", "status": 404, "reason": "missing"}]
+    assert snap["failure_kind"] == "install"
+    assert snap["failure_files"] == ["output/backend/requirements.txt"]

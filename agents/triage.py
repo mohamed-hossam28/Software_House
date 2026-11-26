@@ -16,7 +16,7 @@ import logging
 
 from agents.base import BaseAgent
 from agents.integration import IntegrationAgent
-from agents.test import requirement_ids
+from core.acceptance import requirement_ids
 from core.runtime.repair import RepairResult, RuntimeFailure, Triage, contract_entries_for
 from core.state import ProjectState, TriageVerdict
 

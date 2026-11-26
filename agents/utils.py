@@ -80,17 +80,21 @@ def runtime_snapshot(state: Any) -> dict[str, Any]:
     def enum_str(value: Any) -> str:
         return getattr(value, "value", str(value or "")) or ""
 
+    def dump(value: Any) -> Any:
+        return value.model_dump(mode="json") if hasattr(value, "model_dump") else value
+
     smoke_checks = [
         {
             "check": getattr(check, "check", ""),
             "status": enum_str(getattr(check, "status", "")),
             "message": getattr(check, "message", ""),
             "log": getattr(check, "log", ""),
+            "failures": [dump(f) for f in (getattr(check, "failures", None) or [])],
+            "failure_kind": getattr(check, "failure_kind", "") or "",
+            "failure_files": list(getattr(check, "failure_files", None) or []),
         }
         for check in (getattr(runtime, "smoke_checks", None) or [])
     ]
-    def dump(value: Any) -> Any:
-        return value.model_dump(mode="json") if hasattr(value, "model_dump") else value
 
     scenario_results = [dump(r) for r in (getattr(runtime, "scenario_results", None) or [])]
     verdict = enum_str(getattr(runtime, "verdict", "")) or "skipped"

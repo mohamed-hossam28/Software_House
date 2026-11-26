@@ -26,8 +26,8 @@ def body_of(request: httpx.Request):
     return json.loads(request.content) if request.content else None
 
 
-def run(scenarios, handler, logs=lambda: "", timeout=5.0):
-    return run_scenarios(scenarios, client(handler), logs=logs, timeout=timeout)
+def run(scenarios, handler, logs=lambda: "", timeout=5.0, **kwargs):
+    return run_scenarios(scenarios, client(handler), logs=logs, timeout=timeout, **kwargs)
 
 
 def test_a_value_saved_in_one_step_is_substituted_into_later_paths_and_bodies():
@@ -137,7 +137,9 @@ def test_the_failure_record_holds_scenario_step_request_expected_actual_and_log_
     failure = result.failure
     assert failure.scenario == the_scenario
     assert failure.step == 2
-    assert failure.request.model_dump() == {"method": "PATCH", "path": "/todos/3", "body": {"completed": True}}
+    assert failure.request.model_dump() == {
+        "method": "PATCH", "path": "/todos/3", "body": {"completed": True}, "headers": {},
+    }
     assert failure.expected.status == 200 and failure.expected.fields == {"completed": True}
     assert failure.actual.status == 500 and failure.actual.body == "Internal Server Error"
     assert "TypeError" in failure.log
@@ -200,3 +202,153 @@ def test_step_headers_are_sent_with_saved_values_substituted():
 
     assert result.status == ScenarioStatus.PASSED
     assert seen == [None, "Bearer abc"]
+
+
+# ── Field paths, substitution, deadlines and failure records ───────────────
+
+
+def test_dotted_and_indexed_field_paths_are_resolved_for_expected_fields_and_saves():
+    seen = []
+
+    def handler(request):
+        seen.append(request.url.path)
+        return httpx.Response(200, json={
+            "items": [{"id": 4, "title": "milk"}], "meta": {"total": 1}, "a.b": "literal",
+        })
+
+    [result] = run([scenario(
+        {"call": "GET /todos", "expect": {"status": 200, "fields": {
+            "items.0.title": "milk", "items[0].id": 4, "meta.total": 1, "a.b": "literal",
+        }}, "save": {"first": "items.0.id", "also": "items[0].title"}},
+        {"call": "GET /todos/{first}/{also}", "expect": {"status": 200}},
+    )], handler)
+
+    assert result.status == ScenarioStatus.PASSED, result.failure and result.failure.reasons
+    assert seen == ["/todos", "/todos/4/milk"]
+
+
+def test_a_dotted_field_that_does_not_resolve_fails_the_step():
+    [result] = run([scenario(
+        {"call": "GET /todos", "expect": {"status": 200, "fields": {"items.1.title": "milk"}}},
+    )], lambda r: httpx.Response(200, json={"items": [{"title": "milk"}]}))
+
+    assert result.status == ScenarioStatus.FAILED
+    assert "items.1.title" in result.failure.reasons[0]
+
+
+def test_dicts_inside_lists_match_as_subsets_of_the_same_length_list():
+    def handler(request):
+        return httpx.Response(200, json={"items": [{"id": 1, "title": "milk"}, {"id": 2, "title": "eggs"}]})
+
+    subset, short = run([
+        scenario({"call": "GET /todos", "expect": {"status": 200, "fields": {
+            "items": [{"title": "milk"}, {"title": "eggs"}]}}}, name="subset"),
+        scenario({"call": "GET /todos", "expect": {"status": 200, "fields": {
+            "items": [{"title": "milk"}]}}}, name="short"),
+    ], handler)
+
+    assert subset.status == ScenarioStatus.PASSED
+    assert short.status == ScenarioStatus.FAILED
+
+
+def test_an_invalid_url_or_unexpected_error_fails_the_step_and_later_scenarios_still_run():
+    def handler(request):
+        if request.url.path == "/invalid":
+            raise httpx.InvalidURL("bad url")
+        if request.url.path == "/boom":
+            raise RuntimeError("transport exploded")
+        return httpx.Response(200, json={})
+
+    invalid, boom, fine = run([
+        scenario({"call": "GET /invalid", "expect": {"status": 200}}, name="invalid"),
+        scenario({"call": "GET /boom", "expect": {"status": 200}}, name="boom"),
+        scenario({"call": "GET /fine", "expect": {"status": 200}}, name="fine"),
+    ], handler)
+
+    assert invalid.status == ScenarioStatus.FAILED and "InvalidURL" in invalid.failure.actual.error
+    assert boom.status == ScenarioStatus.FAILED and "transport exploded" in boom.failure.reasons[0]
+    assert fine.status == ScenarioStatus.PASSED
+
+
+def test_substituted_values_are_url_quoted_in_paths_and_rendered_json_style():
+    seen = []
+
+    def handler(request):
+        seen.append((request.url.raw_path.decode(), request.headers.get("X-Flag")))
+        return httpx.Response(200, json={"slug": "a b/c", "done": True, "gone": None})
+
+    [result] = run([scenario(
+        {"call": "GET /start", "expect": {"status": 200},
+         "save": {"slug": "slug", "done": "done", "gone": "gone"}},
+        {"call": "GET /todos/{slug}/{done}/{gone}", "headers": {"X-Flag": "{done}"}, "expect": {"status": 200}},
+    )], handler)
+
+    assert result.status == ScenarioStatus.PASSED
+    assert seen[1] == ("/todos/a%20b%2Fc/true/null", "true")
+
+
+def test_body_strings_substitute_only_saved_names_and_leave_other_braces_alone():
+    seen = []
+
+    def handler(request):
+        seen.append(body_of(request))
+        return httpx.Response(201, json={"id": 7})
+
+    [result] = run([scenario(
+        {"call": "POST /todos", "expect": {"status": 201}, "save": {"todo_id": "id"}},
+        {"call": "POST /notes", "body": {"text": "todo {todo_id} uses {braces}", "raw": "{unknown}"},
+         "expect": {"status": 201}},
+    )], handler)
+
+    assert result.status == ScenarioStatus.PASSED
+    assert seen[1] == {"text": "todo 7 uses {braces}", "raw": "{unknown}"}
+
+
+class _Trickle(httpx.SyncByteStream):
+    """A body that arrives one chunk per tick of a fake clock."""
+
+    def __init__(self, clock, chunks=10):
+        self.clock, self.chunks = clock, chunks
+
+    def __iter__(self):
+        for _ in range(self.chunks):
+            self.clock.now += 1.0
+            yield b" "
+
+
+class _Clock:
+    now = 0.0
+
+    def __call__(self):
+        return self.now
+
+
+def test_a_trickling_response_past_the_step_deadline_fails_the_step():
+    clock = _Clock()
+
+    def handler(request):
+        if request.url.path == "/slow":
+            return httpx.Response(200, headers={"content-type": "application/json"}, stream=_Trickle(clock))
+        return httpx.Response(200, json={})
+
+    slow, fast = run([
+        scenario({"call": "GET /slow", "expect": {"status": 200}}, name="slow"),
+        scenario({"call": "GET /fast", "expect": {"status": 200}}, name="fast"),
+    ], handler, timeout=2.5, clock=clock)
+
+    assert slow.status == ScenarioStatus.FAILED
+    assert slow.failure.actual.status is None
+    assert "2.5" in slow.failure.actual.error
+    assert fast.status == ScenarioStatus.PASSED
+
+
+def test_failure_records_hold_the_sent_headers_with_credentials_masked():
+    [result] = run([scenario(
+        {"call": "GET /me", "headers": {
+            "Authorization": "Bearer abc.def", "Cookie": "session=xyz", "X-Api-Token": "t0k3n", "X-Trace": "abc",
+        }, "expect": {"status": 200}},
+    )], lambda r: httpx.Response(401, json={"detail": "nope"}))
+
+    assert result.failure.request.headers == {
+        "Authorization": "Bearer ***", "Cookie": "***", "X-Api-Token": "***", "X-Trace": "abc",
+    }

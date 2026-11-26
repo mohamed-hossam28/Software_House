@@ -893,9 +893,10 @@ class ScenarioStatus(str, Enum):
 
 class ScenarioRequest(BaseModel):
     """The request a scenario step sent, after saved values were substituted."""
-    method: str = ""
-    path:   str = ""
-    body:   Any = None
+    method:  str = ""
+    path:    str = ""
+    body:    Any = None
+    headers: dict[str, str] = Field(default_factory=dict)          # as sent; credential values masked
 
 
 class ScenarioResponse(BaseModel):

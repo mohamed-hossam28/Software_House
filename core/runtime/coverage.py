@@ -5,21 +5,16 @@ and by contract route (each route's success status and each of its error cases).
 A requirement or route case with no scenario is reported as not covered; the
 `not_testable_by_api` requirements are reported apart, with their reasons.
 GET /health is left out of route coverage: the health Smoke check covers it.
+A route case is `covered` when a scenario step expects it, and `proven` when
+one of those scenarios also passed.
 """
 from __future__ import annotations
 
 from typing import Any, Iterable
 
-from core.acceptance import AcceptanceScenario, match_contract
+from core.acceptance import AcceptanceScenario, match_contract, requirement_ids
 from core.runtime.smoke_checks import HEALTH_PATH
 from core.state import ProjectState, ScenarioResult
-
-
-def _requirement_ids(ps: ProjectState) -> dict[str, str]:
-    """The requirements by id, numbered as the Test agent numbers them (FR-001..., NFR-001...)."""
-    from agents.test import requirement_ids  # the Test agent owns the numbering
-
-    return requirement_ids(ps.requirements)
 
 
 def scenario_coverage(
@@ -33,7 +28,7 @@ def scenario_coverage(
     not_testable = {n.requirement: n.reason for n in ps.not_testable_by_api}
 
     requirements = []
-    for rid, text in _requirement_ids(ps).items():
+    for rid, text in requirement_ids(ps.requirements).items():
         names = [s.name for s in scenarios if s.requirement == rid]
         if names:
             state = "covered"
@@ -68,6 +63,7 @@ def scenario_coverage(
             names = hits.get((i, case["status"]), [])
             case["scenarios"] = [{"name": n, "result": status_of.get(n, "not_run")} for n in names]
             case["covered"] = bool(names)
+            case["proven"] = any(status_of.get(n) == "passed" for n in names)
         routes.append({"route": route, "covered": any(c["covered"] for c in cases), "cases": cases})
 
     return {

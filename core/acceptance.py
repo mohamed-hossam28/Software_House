@@ -21,14 +21,19 @@ Agreed scenario shape:
                 "save": {"todo_id": "id"}}]}
 
 A `{name}` segment in a step's path, or in a header value (e.g.
-`{"Authorization": "Bearer {token}"}`), is a value saved by an earlier step.
+`{"Authorization": "Bearer {token}"}`), is a value saved by an earlier step. In a
+body, only a string that is exactly `{name}` is checked as one (the runner
+substitutes saved names anywhere in body strings and leaves other braces alone).
 """
 from __future__ import annotations
 
 import re
-from typing import Any, Iterable, Literal, Optional, Union
+from typing import TYPE_CHECKING, Any, Iterable, Literal, Optional, Union
 
 from pydantic import BaseModel, Field, field_validator
+
+if TYPE_CHECKING:  # core.state imports this module
+    from core.state import SRSData
 
 #: The HTTP methods a step may call.
 HTTP_METHODS: tuple[str, ...] = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
@@ -42,6 +47,13 @@ _PLACEHOLDER_RE = re.compile(r"\{([^{}/]+)\}")
 
 #: An error status every route may answer with: the framework's request validation error (FastAPI).
 VALIDATION_ERROR_STATUS = 422
+
+
+def requirement_ids(srs: "SRSData") -> dict[str, str]:
+    """The requirements by id: functional FR-001..., then non-functional NFR-001..."""
+    ids = {f"FR-{i:03d}": text for i, text in enumerate(srs.functional_requirements, start=1)}
+    ids.update({f"NFR-{i:03d}": text for i, text in enumerate(srs.non_functional_requirements, start=1)})
+    return ids
 
 
 class StepExpectation(BaseModel):
@@ -169,6 +181,18 @@ def _field_root(field: str) -> str:
     return re.split(r"[.\[]", field, maxsplit=1)[0]
 
 
+def _whole_placeholders(body: Any) -> list[str]:
+    """The names of body strings that are exactly `{name}`, at any depth."""
+    if isinstance(body, str):
+        whole = _PLACEHOLDER_RE.fullmatch(body)
+        return [whole.group(1)] if whole else []
+    if isinstance(body, dict):
+        return [n for v in body.values() for n in _whole_placeholders(v)]
+    if isinstance(body, list):
+        return [n for v in body for n in _whole_placeholders(v)]
+    return []
+
+
 def validate_scenario(
     scenario: AcceptanceScenario,
     contracts: Iterable[Any],
@@ -179,8 +203,8 @@ def validate_scenario(
 
     - unknown_requirement (step 0): the scenario's requirement is not one of
       *requirement_ids* (not checked when no ids are given);
-    - unsaved_placeholder: a `{name}` in the step's path or header values that no
-      earlier step saves;
+    - unsaved_placeholder: a `{name}` in the step's path or header values, or a
+      body string that is exactly `{name}`, that no earlier step saves;
     - unknown_route: no contract entry has the step's method and path;
     - wrong_success_status: a 2xx expected status other than the entry's success_status;
     - undeclared_error_status: a 4xx/5xx expected status the entry's errors do not
@@ -208,6 +232,7 @@ def validate_scenario(
         used = _PLACEHOLDER_RE.findall(step.path)
         for value in step.headers.values():
             used += _PLACEHOLDER_RE.findall(value)
+        used += _whole_placeholders(step.body)
         for name in dict.fromkeys(used):
             if name not in saved:
                 violations.append(ScenarioViolation(
