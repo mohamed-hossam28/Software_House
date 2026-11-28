@@ -302,7 +302,7 @@ def _match_db_name(database_tech: str) -> Optional[str]:
 
 #: The database every run falls back to: the stack resolver uses it when no
 #: database is requested and substitutes it for an unsupported one.
-DEFAULT_DATABASE = "PostgreSQL 16"
+DEFAULT_DATABASE = "SQLite 3"
 
 
 def is_supported_database(database_tech: str) -> bool:

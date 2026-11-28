@@ -78,11 +78,11 @@ def _resolve(raw_prompt: str):
     return TechStackResolver.resolve(state)
 
 
-def test_unsupported_database_is_replaced_by_postgresql_and_the_substitution_recorded():
+def test_unsupported_database_is_replaced_by_sqlite_and_the_substitution_recorded():
     resolved = _resolve("A todo app that stores tasks in DynamoDB.")
 
-    assert resolved.stack["database"] == "PostgreSQL 16"
-    assert resolved.assumptions == ["AWS DynamoDB is not supported; using PostgreSQL 16"]
+    assert resolved.stack["database"] == "SQLite 3"
+    assert resolved.assumptions == ["AWS DynamoDB is not supported; using SQLite 3"]
 
 
 def test_supported_database_is_kept_with_no_assumption():
@@ -126,12 +126,12 @@ def _run_architecture(raw_prompt: str) -> tuple[ArchData, list[str]]:
     return ArchData(**diff["architecture"]), llm.user_messages
 
 
-def test_architecture_step_with_unsupported_database_produces_a_postgresql_contract():
+def test_architecture_step_with_unsupported_database_produces_a_sqlite_contract():
     arch, _ = _run_architecture("A todo app that stores tasks in DynamoDB.")
 
-    assert arch.tech_stack["database"] == "PostgreSQL 16"
-    assert arch.persistence_contract == build_persistence_contract("PostgreSQL 16")
-    assert "AWS DynamoDB is not supported; using PostgreSQL 16" in arch.assumptions
+    assert arch.tech_stack["database"] == "SQLite 3"
+    assert arch.persistence_contract == build_persistence_contract("SQLite 3")
+    assert "AWS DynamoDB is not supported; using SQLite 3" in arch.assumptions
 
 
 def test_architecture_prompt_always_carries_the_persistence_mandate():
