@@ -22,6 +22,28 @@ _Avoid_: rejected write, write failure, corrupt write
 A static-check error finding that Integration's repair step declared a false positive instead of changing the code, with a reason and evidence: code quoted from the file that shows the checker is wrong. A declaration whose evidence is missing, is not in the file, or does not show what the finding asks for is rejected and the finding stays open. A dismissed finding is reported with its reason and evidence, never counted as repaired, and no longer fails the verdict.
 _Avoid_: ignored finding, suppressed finding, waived error
 
+**Test agent**:
+The agent that writes Acceptance scenarios from the requirements and the architecture's contracts alone, in parallel with the Coding agents and without seeing their code. It owns the scenarios, never the app's files.
+_Avoid_: tester, QA agent, test writer
+
+### Runtime verification
+
+**Runtime verification**:
+The stage after Integration that starts the generated app in isolation and checks how it behaves: Smoke checks first, then Acceptance scenarios, with failures sent to Failure triage.
+_Avoid_: runtime checks, dynamic checks, e2e stage
+
+**Smoke check**:
+A fixed check of the running app that needs no LLM, such as the app answering its health route, every contract route existing, or every asset the HTML links being served.
+_Avoid_: fixed check, sanity check
+
+**Acceptance scenario**:
+One black-box test of the running app written by the Test agent: a sequence of HTTP steps, each with what it sends and what the contract says must come back.
+_Avoid_: test case, HTTP test, API test
+
+**Failure triage**:
+The verdict on a failed Acceptance scenario: whether the app's code is wrong, so it goes to the owning Coding agent for repair, or the scenario is wrong, so it goes back to the Test agent.
+_Avoid_: failure classification, blame
+
 ### Workspace
 
 **Layer root**:
