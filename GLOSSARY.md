@@ -19,7 +19,7 @@ The safe-write guard's refusal to write a file whose content looks corrupted, re
 _Avoid_: rejected write, write failure, corrupt write
 
 **Dismissed finding**:
-A static-check error finding that Integration's repair step declared a false positive, with a reason, instead of changing the code. It is reported with its reason, never counted as repaired, and no longer fails the verdict.
+A static-check error finding that Integration's repair step declared a false positive instead of changing the code, with a reason and evidence: code quoted from the file that shows the checker is wrong. A declaration whose evidence is missing, is not in the file, or does not show what the finding asks for is rejected and the finding stays open. A dismissed finding is reported with its reason and evidence, never counted as repaired, and no longer fails the verdict.
 _Avoid_: ignored finding, suppressed finding, waived error
 
 ### Workspace

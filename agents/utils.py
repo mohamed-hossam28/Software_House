@@ -37,11 +37,16 @@ def static_checks_snapshot(state: Any) -> dict[str, Any]:
             "severity": enum_str(getattr(finding, "severity", "")),
             "line": getattr(finding, "line", 0),
             "message": getattr(finding, "message", ""),
+            "evidence": getattr(finding, "evidence", ""),
         }
 
     serialized = [serialize(finding) for finding in findings]
     dismissed = [
-        {"finding": serialize(getattr(d, "finding", None)), "reason": getattr(d, "reason", "")}
+        {
+            "finding": serialize(getattr(d, "finding", None)),
+            "reason": getattr(d, "reason", ""),
+            "evidence": getattr(d, "evidence", ""),
+        }
         for d in (getattr(static_checks, "dismissed", None) or [])
     ]
     error_count = sum(1 for finding in serialized if finding["severity"] == "error")

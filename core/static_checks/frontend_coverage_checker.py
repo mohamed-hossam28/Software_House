@@ -11,7 +11,14 @@ match any value). Top-level string constants are resolved
 (`${API_BASE}/todos` with `const API_BASE = '/api'` is /api/todos); a call
 whose leading base URL could not be resolved covers a contract whose path ends
 with the call's path, method still required to match. A contract with no
-matching call is an ERROR finding naming its method and path.
+matching call is an ERROR finding naming its method and path, worded as what
+the checker observed rather than as a fact about the code; its evidence lists
+the frontend calls the checker did read (method, path, file and line), so a
+misread call is visible to the repair step and in the report.
+
+A repair reply may dismiss such a finding only by quoting the call:
+coverage_evidence_problem is the frontend coverage rule for that quote (see
+core.static_checks.dismissal).
 
 Each finding is attributed to the manifest-planned frontend file that should
 make the call, so Integration's repair-by-owner path hands it to the frontend
@@ -22,13 +29,13 @@ frontend file and no JavaScript) is not checked. Contracts not marked
 
 Calls whose URL cannot be resolved statically are not seen, so a route the
 frontend reaches only through such a call is reported; Integration's repair
-step can dismiss that as a false positive.
+step can dismiss that as a false positive by quoting the call.
 """
 import re
 from typing import Any
 
 from core.state import FindingSeverity, StaticFinding, owner_layer
-from core.static_checks.http_paths import normalize_path, path_shape
+from core.static_checks.http_paths import PATH_SLOT, normalize_path, path_shape
 from core.static_checks.js_checker import FrontendCall, call_served, extract_frontend_calls
 
 _JS_SUFFIXES = (".js", ".mjs")
@@ -49,6 +56,7 @@ def check_frontend_coverage(
         return []                                  # no frontend in this run
     calls = extract_frontend_calls(files)
     target = _call_file_target(planned)
+    evidence = _calls_read(calls)
     findings: list[StaticFinding] = []
     for method, path in required:
         if _called(method, path, calls):
@@ -59,14 +67,61 @@ def check_frontend_coverage(
             severity=FindingSeverity.ERROR,
             line=0,
             message=(
-                f"Frontend never calls {method} {path}, a contract route marked "
-                f"used_by_frontend (no fetch/axios/request-helper call matches "
-                f"method and path); add the call the UI needs. It may belong in the "
-                f"script that owns the UI handler for it (form submit, checkbox, "
-                f"button) rather than the file this finding names"
+                f"No frontend call to {method} {path} was found; it is a contract "
+                f"route marked used_by_frontend. If the UI does not make this call, "
+                f"add it, in the script that owns its UI handler (form submit, "
+                f"checkbox, button), which may not be the file this finding names. "
+                f"If the code already makes this call, the checker misread it: "
+                f"declare a false positive quoting the call"
             ),
+            evidence=evidence,
         ))
     return findings
+
+
+#: Most calls listed in a finding's evidence.
+_MAX_EVIDENCE_CALLS = 15
+
+
+def _calls_read(calls: list[FrontendCall]) -> str:
+    """The frontend calls the checker read, as finding evidence."""
+    if not calls:
+        return "no frontend HTTP calls."
+    shown = [
+        f"{c.method} {c.candidates[0].replace(PATH_SLOT, '{param}')} ({c.file} line {c.line})"
+        for c in calls[:_MAX_EVIDENCE_CALLS]
+    ]
+    more = len(calls) - len(shown)
+    tail = f", and {more} more" if more > 0 else ""
+    return "these frontend calls: " + ", ".join(shown) + tail + "."
+
+
+_MESSAGE_RE = re.compile(r"^No frontend call to (\S+) (\S+) was found")
+#: Methods whose name in a quote means the call is not a plain (GET) fetch.
+_METHOD_WORDS = re.compile(r"\b(get|post|put|patch|delete)\b", re.IGNORECASE)
+
+
+def coverage_evidence_problem(finding: StaticFinding, evidence: str) -> str:
+    """Why *evidence* does not show the call a coverage finding says is missing; "" when it does.
+
+    The quote must be a call (has "("), mention the last literal segment of
+    the route's path (`todos` for /api/todos/{id}; a variable such as
+    TODOS_URL counts), and name the route's method, except that GET may go
+    unnamed when no other method is named, since fetch defaults to GET.
+    """
+    match = _MESSAGE_RE.match(finding.message)
+    if match is None:
+        return ""
+    method, path = match.group(1).upper(), match.group(2)
+    if "(" not in evidence:
+        return f"evidence {evidence!r} is not a call"
+    literals = [seg for seg in path.split("/") if seg and not seg.startswith("{")]
+    if literals and literals[-1].lower() not in evidence.lower():
+        return f"evidence {evidence!r} does not mention {literals[-1]!r} from {path}"
+    named = {word.upper() for word in _METHOD_WORDS.findall(evidence)}
+    if method in named or (method == "GET" and not named):
+        return ""
+    return f"evidence {evidence!r} does not show a {method} call"
 
 
 def _required_contracts(architecture: Any) -> list[tuple[str, str]]:

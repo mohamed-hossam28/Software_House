@@ -20,10 +20,18 @@ checker seam (core.static_checks.run_all_checks) over them, and repairs:
     content, all its findings with line numbers, and the relevant contract
     excerpt (API contract for HTTP issues, Code Manifest field contract for
     schema issues)
+  - each finding is shown with its evidence (what the checker saw, e.g. the
+    frontend calls it read), so a misread is visible to the repair step
   - the repair reply may declare a numbered finding a false positive, with a
-    reason, instead of changing the code; the finding is then Dismissed (kept
-    with its reason in static_checks.dismissed), never counted as repaired,
-    and a reply that only dismisses leaves the file unchanged
+    reason and evidence: code quoted from the file as sent that shows the
+    checker is wrong. The quote must pass the dismissal evidence rule
+    (core.static_checks.dismissal): present in the file, and for checks with
+    their own rule (frontend coverage) showing what the finding asks for. An
+    accepted finding is Dismissed (kept with its reason and evidence in
+    static_checks.dismissed), never counted as repaired, and a reply that only
+    dismisses leaves the file unchanged; a rejected declaration is logged and
+    its finding stays open. A whole-file `false_positive: true` quotes no
+    evidence, so it dismisses nothing
   - the repair prompt bans the workarounds that clear a checker without
     fixing the cause: guessing method names, building identifiers at runtime,
     and catching broad exceptions to hide a mismatch
@@ -77,6 +85,7 @@ from core.state import (
 )
 from core.runtime.repair import SYNTAX_CHECKS, RepairResult
 from core.static_checks import run_all_checks
+from core.static_checks.dismissal import dismissal_problem
 from core.static_checks.persistence_checker import PERSISTENCE_CHECKS
 from core.workspace import dotted_import
 
@@ -182,22 +191,25 @@ def _still_reported(
     return kept
 
 
-def _false_positives(data: dict, file_errors: list[StaticFinding]) -> list[DismissedFinding]:
-    """The findings a repair reply declares false positives, each with a non-empty reason.
+def _false_positives(
+    data: dict, file_errors: list[StaticFinding], content: str
+) -> list[DismissedFinding]:
+    """The findings a repair reply declares false positives and backs with evidence.
 
-    Either `"false_positives": [{"finding": <1-based number>, "reason": "..."}]`,
-    or `"false_positive": true` with one `"reason"` covering every finding of the file.
-    A declaration without a reason dismisses nothing.
+    Shape: `"false_positives": [{"finding": <1-based number>, "reason": "...",
+    "evidence": "<code quoted from the file>"}]`. A declaration is accepted only
+    with a non-empty reason and evidence that passes the dismissal evidence rule
+    (core.static_checks.dismissal) against *content*, the file as it was sent
+    for repair. A rejected declaration is logged and its finding stays open. The
+    older whole-file form (`"false_positive": true`) carries no evidence for
+    any finding, so it dismisses nothing.
     """
+    filepath = file_errors[0].file if file_errors else ""
     if data.get("false_positive") is True:
-        reason = str(data.get("reason", "") or "").strip()
-        if not reason or not file_errors:
-            return []
         logger.warning(
-            "[IntegrationAgent] %s: whole-file false_positive dismisses every finding (%d): %s",
-            file_errors[0].file, len(file_errors), reason,
+            "[IntegrationAgent] %s: whole-file false_positive rejected: a dismissal "
+            "must name each finding and quote its evidence", filepath,
         )
-        return [DismissedFinding(finding=f, reason=reason) for f in file_errors]
     dismissed: list[DismissedFinding] = []
     seen: set[int] = set()
     entries = data.get("false_positives")
@@ -209,9 +221,19 @@ def _false_positives(data: dict, file_errors: list[StaticFinding]) -> list[Dismi
             index = int(entry.get("finding")) - 1
         except (TypeError, ValueError):
             continue
-        if reason and 0 <= index < len(file_errors) and index not in seen:
-            seen.add(index)
-            dismissed.append(DismissedFinding(finding=file_errors[index], reason=reason))
+        if not reason or not 0 <= index < len(file_errors) or index in seen:
+            continue
+        finding = file_errors[index]
+        evidence = str(entry.get("evidence", "") or "").strip()
+        problem = dismissal_problem(finding, evidence, content)
+        if problem:
+            logger.warning(
+                "[IntegrationAgent] %s: dismissal of [%s] finding %d rejected: %s",
+                filepath, finding.check, index + 1, problem,
+            )
+            continue
+        seen.add(index)
+        dismissed.append(DismissedFinding(finding=finding, reason=reason, evidence=evidence))
     return dismissed
 
 
@@ -242,16 +264,26 @@ _REPAIR_BANS = (
 #: The repair reply's JSON shape.
 _REPAIR_REPLY_FORMAT = (
     '{"filepath": "<path>", "code": "<full corrected file>", '
-    '"false_positives": [{"finding": <finding number>, "reason": "<why the finding is wrong>"}]}'
+    '"false_positives": [{"finding": <finding number>, "reason": "<why the finding is wrong>", '
+    '"evidence": "<code copied exactly from the file that shows it>"}]}'
+)
+
+#: How a false positive must be declared; shared by the system and user prompts.
+_DISMISSAL_RULE = (
+    "A static checker can be wrong. When a finding is a false positive (the code is "
+    "right and the checker misread it), declare it in false_positives instead of "
+    "changing the code to satisfy the checker, with a reason and, in \"evidence\", "
+    "the code that proves it copied exactly from the current file content (it may "
+    "span lines; for a missing call, quote the call). A declaration without "
+    "evidence, or whose evidence is not in the file or does not show what the "
+    "finding asks for, is rejected and the finding stays open."
 )
 
 _REPAIR_SYSTEM_PROMPT = (
     "You are the Integration Agent's code repair step. You receive ONE generated "
     "file, the numbered static-check findings against it, and the relevant contracts. "
     "Fix every real finding at its cause while changing as little as possible. "
-    "A static checker can be wrong: when a finding is a false positive, declare it "
-    "in false_positives with a reason instead of changing the code to satisfy the "
-    "checker. " + " ".join(_REPAIR_BANS) + " "
+    + _DISMISSAL_RULE + " " + " ".join(_REPAIR_BANS) + " "
     f"Reply with a single JSON object: {_REPAIR_REPLY_FORMAT}. Omit \"code\" when "
     "every finding is a false positive; the file is then left unchanged."
 )
@@ -551,7 +583,7 @@ class IntegrationAgent(BaseAgent):
             logger.error("[IntegrationAgent] repair reply for %s is not a JSON object", filepath)
             return RepairRound(file_errors, False)
 
-        declared = _false_positives(data, file_errors)
+        declared = _false_positives(data, file_errors, files.get(filepath, ""))
 
         def record(dismissals: list[DismissedFinding]) -> None:
             for dismissal in dismissals:
@@ -656,9 +688,7 @@ class IntegrationAgent(BaseAgent):
             "Fix every real finding below at its cause and return the FULL corrected file content.",
             f"Reply with a single JSON object: {_REPAIR_REPLY_FORMAT}.",
             "Change only what the findings require; keep everything else identical.",
-            "If a finding is a false positive (the checker is wrong, the code is right), list its "
-            "number in false_positives with the reason instead of changing the code; omit \"code\" "
-            "when every finding is a false positive.",
+            _DISMISSAL_RULE + " Omit \"code\" when every finding is a false positive.",
             "",
             "## Forbidden workarounds",
             *(f"- {ban}" for ban in _REPAIR_BANS),
@@ -668,6 +698,8 @@ class IntegrationAgent(BaseAgent):
         for number, f in enumerate(file_errors, start=1):
             location = f"line {f.line}" if f.line else "file"
             lines.append(f"{number}. [{f.check}] {location}: {f.message}")
+            if f.evidence:
+                lines.append(f"   Checker saw: {f.evidence}")
 
         lines += ["", "## Current file content"]
         ext = os.path.splitext(filepath)[1].lstrip(".")

@@ -200,9 +200,9 @@ class TestBaseUrlCalls:
     def test_suffix_fallback_still_requires_same_method(self):
         js = "fetch(`${window.API_BASE}/todos`);\n"
         findings = coverage({APP_JS: js})
-        assert sorted(f.message.split(",")[0] for f in findings) == [
-            "Frontend never calls PATCH /api/todos/{id}",
-            "Frontend never calls POST /api/todos",
+        assert sorted(f.message.split(" was found")[0] for f in findings) == [
+            "No frontend call to PATCH /api/todos/{id}",
+            "No frontend call to POST /api/todos",
         ]
 
     def test_suffix_fallback_needs_a_literal_segment(self):
@@ -267,9 +267,9 @@ class TestLocalValues:
             "})();\n"
         )
         findings = coverage({APP_JS: js})
-        assert sorted(f.message.split(",")[0] for f in findings) == [
-            "Frontend never calls PATCH /api/todos/{id}",
-            "Frontend never calls POST /api/todos",
+        assert sorted(f.message.split(" was found")[0] for f in findings) == [
+            "No frontend call to PATCH /api/todos/{id}",
+            "No frontend call to POST /api/todos",
         ]
 
     def test_conflicting_variable_values_are_not_guessed(self):

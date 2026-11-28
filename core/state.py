@@ -798,6 +798,10 @@ class StaticFinding(BaseModel):
     severity: FindingSeverity = FindingSeverity.ERROR
     line:     int = 0                                               # 1-based source line; 0 = not applicable
     message:  str = ""
+    #: What the checker saw that led to the finding (e.g. the calls it read).
+    #: Shown to repair and in reports; not part of a finding's identity, so it
+    #: may change when the file is rewritten.
+    evidence: str = ""
 
 
 class StaticVerdict(str, Enum):
@@ -834,8 +838,9 @@ def final_status(static_verdict: StaticVerdict | str, runtime_verdict: str = "sk
 
 class DismissedFinding(BaseModel):
     """A finding the repair step declared a false positive, with its reason, instead of repairing it."""
-    finding: StaticFinding
-    reason:  str = ""
+    finding:  StaticFinding
+    reason:   str = ""
+    evidence: str = ""     # code quoted from the file that shows the checker is wrong
 
 
 class StaticChecks(BaseModel):

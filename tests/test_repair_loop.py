@@ -715,11 +715,22 @@ class TestMissingFileRecovery:
         assert diff["static_checks"]["rounds"] == 0
 
 
-def false_positive_reply(filepath: str, reasons: dict[int, str], code: str | None = None) -> str:
+#: A quote present in every import fixture below, so dismissals carry valid evidence.
+IMPORT_EVIDENCE = "from db.models import TodoItem"
+
+
+def false_positive_reply(
+    filepath: str,
+    reasons: dict[int, str],
+    code: str | None = None,
+    evidence: str = IMPORT_EVIDENCE,
+) -> str:
     """Repair reply declaring numbered findings false positives, optionally with code."""
     reply: dict = {
         "filepath": filepath,
-        "false_positives": [{"finding": n, "reason": r} for n, r in reasons.items()],
+        "false_positives": [
+            {"finding": n, "reason": r, "evidence": evidence} for n, r in reasons.items()
+        ],
     }
     if code is not None:
         reply["code"] = code
@@ -753,19 +764,20 @@ class TestFalsePositiveRepairReply:
         assert dismissed["finding"]["check"] == "python_imports"
         assert "TodoItem" in dismissed["finding"]["message"]
 
-    def test_whole_reply_false_positive_dismisses_every_finding(self, workspace):
+    def test_whole_reply_false_positive_dismisses_nothing(self, workspace):
+        # A whole-file declaration names no finding and quotes no evidence.
         ps = make_import_state()
         path, original = BAD_IMPORT
-        provider = FakeRepairProvider([
-            json.dumps({"filepath": path, "false_positive": True, "reason": self.REASON})
-        ])
+        whole = json.dumps({"filepath": path, "false_positive": True, "reason": self.REASON})
+        provider = FakeRepairProvider([whole, whole])
 
         diff = IntegrationAgent(provider=provider, retries=1, workspace=workspace).run(ps)
 
         checks = diff["static_checks"]
         assert ps.generated_code.backend[path] == original
         assert checks["repaired_files"] == []
-        assert [d["reason"] for d in checks["dismissed"]] == [self.REASON]
+        assert checks["dismissed"] == []
+        assert checks["verdict"] == StaticVerdict.FAILED.value
 
     def test_false_positive_without_reason_is_not_dismissed(self, workspace):
         ps = make_import_state()
@@ -920,18 +932,17 @@ class TestDismissalIdentity:
         assert checks["verdict"] == StaticVerdict.REPAIRED.value
         assert checks["dismissed"] == [], "the rewrite removed the finding; nothing was dismissed"
 
-    def test_whole_file_false_positive_logs_a_warning(self, workspace, caplog):
+    def test_whole_file_false_positive_logs_its_rejection(self, workspace, caplog):
         ps = self._twin_state()
-        provider = FakeRepairProvider([
-            json.dumps({"filepath": self.PATH, "false_positive": True, "reason": self.REASON})
-        ])
+        whole = json.dumps({"filepath": self.PATH, "false_positive": True, "reason": self.REASON})
+        provider = FakeRepairProvider([whole, whole])
 
         with caplog.at_level("WARNING", logger="agents.integration"):
             diff = IntegrationAgent(provider=provider, retries=1, workspace=workspace).run(ps)
 
-        assert len(diff["static_checks"]["dismissed"]) == 2
+        assert diff["static_checks"]["dismissed"] == []
         assert any(
-            r.levelname == "WARNING" and self.PATH in r.getMessage() and "every finding" in r.getMessage()
+            r.levelname == "WARNING" and self.PATH in r.getMessage() and "rejected" in r.getMessage()
             for r in caplog.records
         )
 
