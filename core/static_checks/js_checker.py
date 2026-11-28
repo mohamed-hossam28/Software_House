@@ -128,7 +128,7 @@ def _parse(code: str) -> tuple[Any, dict[str, Any] | None]:
     parsers = [*attempts, _sanitized_parser(attempts[0])]
     for parser in parsers:
         try:
-            return parser(code), None
+            return parser(code, {"loc": True}), None
         except Exception as exc:  # esprima.error_handler.Error and defensive
             error = {
                 "message": getattr(exc, "message", None) or str(exc),
@@ -145,8 +145,8 @@ _IMPORT_META_RE = re.compile(r"\bimport\s*\.\s*meta\b")
 def _sanitized_parser(parser):
     """Wrap *parser* to rewrite `import.meta` into a plain identifier first."""
 
-    def parse(code: str):
-        return parser(_IMPORT_META_RE.sub("__import_meta__", code))
+    def parse(code: str, options: dict[str, Any] | None = None):
+        return parser(_IMPORT_META_RE.sub("__import_meta__", code), options)
 
     return parse
 
@@ -240,7 +240,7 @@ def _frontend_calls(tree: Any, helpers: "_Helpers"):
         prefix: str | None = ""
         if url_expr is None:
             url_expr, method, prefix = _helper_call_info(node, helpers.specs)
-        readings = _path_readings(url_expr, helpers.consts, prefix)
+        readings = _path_readings(url_expr, helpers.consts, prefix, helpers.bindings)
         if readings and method:
             yield FrontendCall(
                 "", _node_line(node), method,
@@ -390,6 +390,7 @@ class _Helpers(NamedTuple):
     specs: dict[_CalleeKey, _HelperSpec]   # callee key → helper spec
     forwarding: set[int]                   # id() of calls forwarding a parameter as URL
     consts: dict[str, str]                 # top-level string constants by name
+    bindings: dict[str, Any]               # unambiguous variables → their init expression
 
 
 class _Function(NamedTuple):
@@ -433,7 +434,7 @@ def _find_request_helpers(trees) -> _Helpers:
         for call, key, args in fn.calls
         if _forwarded_path_index(fn, specs.get(key), args) is not None
     }
-    return _Helpers(specs, forwarding, consts)
+    return _Helpers(specs, forwarding, consts, _variable_bindings(trees))
 
 
 def _class_instances(trees) -> dict[str, list[str]]:
@@ -571,7 +572,9 @@ def _derive_helper(
             local = _param_prefix(args[spec.path_index], fn.params[path_index], fn, consts)
             prefix = None if local is None or spec.prefix is None else spec.prefix + local
             return _HelperSpec(
-                path_index, _forward_method(spec.method, args, fn.params), prefix,
+                path_index,
+                _forward_method(spec.method, args, fn.params, fn.local_values),
+                prefix,
             )
     return None
 
@@ -652,18 +655,36 @@ def _forward_method(
     method: _MethodSpec,
     args: list[Any],
     params: list[str | None],
+    local_values: dict[str, Any] | None = None,
 ) -> _MethodSpec:
     """The caller's method spec, given the arguments it passes to a helper with *method*.
 
     With no parameters (a call site), the result is always ("literal", METHOD).
+    An argument that is a local variable of the caller (`var options = {method:
+    method}; fetch(url, options)`) is read through to its value.
     """
     if method[0] == "literal":
         return method
     kind, index, default = method
     arg = args[index] if index < len(args) else None
+    arg = _follow_local(arg, params, local_values or {})
     if kind == "arg":
         return _method_value_spec(arg, params, default) or ("literal", default)
     return _options_spec(arg, params, default)
+
+
+def _follow_local(expr: Any, params, local_values: dict[str, Any]) -> Any:
+    """*expr*, or the value a local (non-parameter) variable it names was given."""
+    for _ in range(4):
+        if (
+            expr is None
+            or expr.type != "Identifier"
+            or expr.name in params
+            or expr.name not in local_values
+        ):
+            break
+        expr = local_values[expr.name]
+    return expr
 
 
 def _method_value_spec(expr: Any, params: list[str | None], default: str) -> _MethodSpec | None:
@@ -784,6 +805,32 @@ def _top_level_constants(trees) -> dict[str, str]:
     return values
 
 
+def _variable_bindings(trees) -> dict[str, Any]:
+    """{name: init expression} of variables declared exactly once across *trees*.
+
+    Any scope and any kind (`var`, `let`, `const`), so a URL variable inside an
+    IIFE or a function is followed. Scopes are not tracked, so a name is left
+    out whenever it could mean something else at the call: declared more than
+    once, ever reassigned, or used as a function parameter anywhere.
+    """
+    inits: dict[str, Any] = {}
+    ambiguous: set[str] = set()
+    for tree in trees:
+        for node in _walk(tree):
+            if node.type == "VariableDeclarator" and node.id.type == "Identifier":
+                name = node.id.name
+                if name in inits or node.init is None:
+                    ambiguous.add(name)
+                inits.setdefault(name, node.init)
+            elif node.type == "AssignmentExpression" and node.left.type == "Identifier":
+                ambiguous.add(node.left.name)
+            elif node.type == "UpdateExpression" and node.argument.type == "Identifier":
+                ambiguous.add(node.argument.name)
+            elif node.type in ("FunctionDeclaration", *_FUNCTION_TYPES):
+                ambiguous.update(p for p in _params(node) if p)
+    return {name: init for name, init in inits.items() if name not in ambiguous}
+
+
 def _static_text(expr: Any, consts: dict[str, str]) -> str | None:
     """The full string value of *expr* when every part is static; else None."""
     parts = _flatten(expr, consts)
@@ -792,12 +839,34 @@ def _static_text(expr: Any, consts: dict[str, str]) -> str | None:
     return "".join(part[1] for part in parts)
 
 
-def _flatten(expr: Any, consts: dict[str, str], origin: str = "concat") -> list[_Part]:
-    """*expr* as a sequence of static text and unresolved expression parts."""
+def _flatten(
+    expr: Any,
+    consts: dict[str, str],
+    origin: str = "concat",
+    bindings: dict[str, Any] | None = None,
+    expanding: frozenset[str] = frozenset(),
+) -> list[_Part]:
+    """*expr* as a sequence of static text and unresolved expression parts.
+
+    With *bindings*, a variable that is not a constant is replaced by the parts
+    of the expression it was declared with (`var url = base + '/todos'`); one
+    whose value turns out fully static reads like a constant.
+    """
     if expr.type == "Literal" and isinstance(expr.value, str):
         return [("text", expr.value, False)]
     if expr.type == "Identifier" and expr.name in consts:
         return [("text", consts[expr.name], True)]
+    if (
+        bindings
+        and expr.type == "Identifier"
+        and expr.name in bindings
+        and expr.name not in expanding
+        and len(expanding) < 4
+    ):
+        parts = _flatten(bindings[expr.name], consts, origin, bindings, expanding | {expr.name})
+        if parts and all(part[0] == "text" for part in parts):
+            return [("text", "".join(part[1] for part in parts), True)]
+        return parts
     if expr.type == "TemplateLiteral":
         parts: list[_Part] = []
         expressions = list(expr.expressions or [])
@@ -805,19 +874,28 @@ def _flatten(expr: Any, consts: dict[str, str], origin: str = "concat") -> list[
             if quasi.value.raw:
                 parts.append(("text", quasi.value.raw, False))
             if index < len(expressions):
-                parts.extend(_flatten(expressions[index], consts, "template"))
+                parts.extend(
+                    _flatten(expressions[index], consts, "template", bindings, expanding)
+                )
         return parts
     if expr.type == "BinaryExpression" and expr.operator == "+":
-        return _flatten(expr.left, consts) + _flatten(expr.right, consts)
+        return (
+            _flatten(expr.left, consts, "concat", bindings, expanding)
+            + _flatten(expr.right, consts, "concat", bindings, expanding)
+        )
     return [("expr", expr, origin)]
 
 
-def _raw_readings(expr: Any, consts: dict[str, str]) -> list[_Reading]:
+def _raw_readings(
+    expr: Any,
+    consts: dict[str, str],
+    bindings: dict[str, Any] | None = None,
+) -> list[_Reading]:
     """Raw (unnormalized) path readings of URL *expr*; see the section notes."""
     if expr is None:
         return []
     readings: list[_Reading] = [("", False, False)]
-    for part in _flatten(expr, consts):
+    for part in _flatten(expr, consts, "concat", bindings):
         next_readings: list[_Reading] = []
         for text, dropped, const_only in readings:
             if part[0] == "text":
@@ -850,6 +928,7 @@ def _path_readings(
     expr: Any,
     consts: dict[str, str],
     prefix: str | None = "",
+    bindings: dict[str, Any] | None = None,
 ) -> list[tuple[str, bool]]:
     """Normalized (path, base dropped) readings of a URL expression, best first.
 
@@ -859,7 +938,7 @@ def _path_readings(
     path first. Empty list = statically unresolvable as a standalone URL.
     """
     raws: list[tuple[str, bool]] = []
-    for text, dropped, _ in _raw_readings(expr, consts):
+    for text, dropped, _ in _raw_readings(expr, consts, bindings):
         if prefix is None:
             raws.append((text, True))
         elif prefix:                     # the call-site path first: messages name it

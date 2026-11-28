@@ -216,6 +216,73 @@ class TestBaseUrlCalls:
         assert len(findings) == 1 and "PATCH /api/todos/{id}" in findings[0].message
 
 
+PLAIN_TODO_CONTRACTS = [
+    ("GET", "/todos", True),
+    ("POST", "/todos", True),
+    ("PATCH", "/todos/{id}", True),
+    ("DELETE", "/todos/{id}", True),
+]
+
+# Run proj_3425973935's shape: an IIFE with `var`s, a runtime base URL, a URL
+# variable built from it, and a helper that builds its fetch options locally.
+IIFE_HELPER_JS = """
+(function () {
+  'use strict';
+  var API_BASE = (window.APP_CONFIG && window.APP_CONFIG.API_BASE) || '';
+  var TODOS_URL = API_BASE + '/todos';
+
+  async function request(method, url, body) {
+    var options = { method: method, headers: { Accept: 'application/json' } };
+    if (body !== undefined) options.body = JSON.stringify(body);
+    var res = await fetch(url, options);
+    return res.status === 204 ? null : res.json();
+  }
+
+  async function loadTodos() { return request('GET', TODOS_URL); }
+  async function createTodo(title) { return request('POST', TODOS_URL, { title: title }); }
+  async function patchTodo(id, changes) {
+    return request('PATCH', `${API_BASE}/todos/${id}`, changes);
+  }
+  async function deleteTodo(id) { return request('DELETE', `${API_BASE}/todos/${id}`); }
+})();
+"""
+
+
+class TestLocalValues:
+    def test_iife_helper_with_local_options_and_url_variable_covers_all_routes(self):
+        assert coverage({APP_JS: IIFE_HELPER_JS}, contracts=PLAIN_TODO_CONTRACTS) == []
+
+    def test_helper_method_read_through_local_options_object(self):
+        # Without the PATCH call, only PATCH is missing: DELETE is not read as GET.
+        js = IIFE_HELPER_JS.replace("request('PATCH'", "request('GET'")
+        findings = coverage({APP_JS: js}, contracts=PLAIN_TODO_CONTRACTS)
+        assert len(findings) == 1 and "PATCH /todos/{id}" in findings[0].message
+
+    def test_url_variable_with_runtime_base_still_requires_same_method(self):
+        js = (
+            "(function () {\n"
+            "  var base = window.BASE || '';\n"
+            "  var url = base + '/todos';\n"
+            "  fetch(url);\n"
+            "})();\n"
+        )
+        findings = coverage({APP_JS: js})
+        assert sorted(f.message.split(",")[0] for f in findings) == [
+            "Frontend never calls PATCH /api/todos/{id}",
+            "Frontend never calls POST /api/todos",
+        ]
+
+    def test_conflicting_variable_values_are_not_guessed(self):
+        js = (
+            "function a() { var url = '/todos'; return url; }\n"
+            "function b() { var url = '/other'; return fetch(url, {method: 'POST'}); }\n"
+            "fetch('/api/todos');\n"
+            "fetch('/api/todos/1', {method: 'PATCH'});\n"
+        )
+        findings = coverage({APP_JS: js})
+        assert len(findings) == 1 and "POST /api/todos" in findings[0].message
+
+
 class TestTargetSelection:
     def test_keywords_match_whole_words_only(self):
         manifest = make_manifest(APP_JS)

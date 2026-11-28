@@ -480,7 +480,7 @@ class TestRepairPromptAndTargets:
         _, user = provider.prompts[0]
         assert path in user
         assert "fetch('/api/v1/nope')" in user, "the failing file content must be in the prompt"
-        assert "[js_urls] line 1" in user, "findings must appear with line numbers"
+        assert "[js_urls] line 2" in user, "findings must appear with line numbers"
         assert "GET /api/v1/boards" in user, "HTTP findings get the API contract excerpt"
         assert "name: str" in user, "contract request/response fields are included"
 
