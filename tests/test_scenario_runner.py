@@ -352,3 +352,34 @@ def test_failure_records_hold_the_sent_headers_with_credentials_masked():
     assert result.failure.request.headers == {
         "Authorization": "Bearer ***", "Cookie": "***", "X-Api-Token": "***", "X-Trace": "abc",
     }
+
+
+def test_saved_values_are_substituted_into_expected_fields():
+    # Run proj_3425973935's shape: save the created id, then expect GET to return it.
+    def handler(request):
+        if request.method == "POST":
+            return httpx.Response(201, json={"id": "13f2b38e", "n": 7})
+        return httpx.Response(200, json={"id": "13f2b38e", "n": 7, "label": "todo 13f2b38e"})
+
+    [result] = run([scenario(
+        {"call": "POST /todos", "expect": {"status": 201}, "save": {"todo_id": "id", "num": "n"}},
+        {"call": "GET /todos/{todo_id}", "expect": {"status": 200, "fields": {
+            "id": "{todo_id}", "n": "{num}", "label": "todo {todo_id}"}}},
+    )], handler)
+
+    assert result.status == ScenarioStatus.PASSED, result.failure and result.failure.reasons
+
+
+def test_a_substituted_expected_field_that_differs_still_fails():
+    def handler(request):
+        if request.method == "POST":
+            return httpx.Response(201, json={"id": "a1"})
+        return httpx.Response(200, json={"id": "b2"})
+
+    [result] = run([scenario(
+        {"call": "POST /todos", "expect": {"status": 201}, "save": {"todo_id": "id"}},
+        {"call": "GET /todos/{todo_id}", "expect": {"status": 200, "fields": {"id": "{todo_id}"}}},
+    )], handler)
+
+    assert result.status == ScenarioStatus.FAILED
+    assert any("'b2'" in r and "'a1'" in r for r in result.failure.reasons)

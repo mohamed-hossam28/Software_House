@@ -7,7 +7,9 @@ Each scenario starts with no saved values. Each step:
     values must name a value an earlier step saved; in body strings only saved
     names are replaced and other braces are left alone (a string that is
     exactly `{name}` takes the saved value with its JSON type). Non-string
-    values render JSON-style (`true`, `null`, `7`);
+    values render JSON-style (`true`, `null`, `7`). Expected field values are
+    substituted the same way as body strings, so a step can expect the id an
+    earlier step saved (`"id": "{todo_id}"`);
   - sends the request under a total deadline of the step timeout: each phase
     (connect, read, ...) is bounded by it, and a body that trickles in past the
     deadline fails the step too;
@@ -154,7 +156,7 @@ def _run_step(
         if not is_json or not isinstance(payload, dict):
             reasons.append(f"expected fields {sorted(step.expect.fields)} but the response is not a JSON object")
         else:
-            reasons += _field_mismatches(step.expect.fields, payload)
+            reasons += _field_mismatches(_substitute_body(step.expect.fields, saved), payload)
     if not reasons:
         for name, field in step.save.items():
             found, value = _lookup(payload, field) if is_json else (False, None)
