@@ -11,9 +11,10 @@ ROUND 2 (depends on Round 1 — single call)
   └── Call C: api_contracts      (needs tech_stack + system_components)
 
 The tech stack is resolved deterministically before Round 1
-(TechStackResolver: defaults ← store ← SRS-detected). Call A's proposed
-tech_stack can only fill layers the resolver left unspecified; it never
-overrides a resolved layer (merge_tech_stack).
+(TechStackResolver: defaults ← store ← SRS-detected), then fitted to the
+Runtime stack (core.stack): FastAPI, a plain HTML/CSS/JavaScript frontend and
+SQLite, the one stack Runtime verification's Docker template runs. Call A's
+proposed tech_stack never changes it and adds no layer (merge_tech_stack).
 """
 
 import logging
@@ -32,20 +33,16 @@ from core.entity_contract import (
     uuid_contract_ids,
     uuid_entity_ids,
 )
-from core.state import ProjectState, ArchData, SRSData, APIContract, APIErrorCase, classify_complexity, build_persistence_contract, persistence_mandate, DEFAULT_DATABASE, is_supported_database
+from core.state import ProjectState, ArchData, SRSData, APIContract, APIErrorCase, classify_complexity, build_persistence_contract, persistence_mandate
+from core.stack import RUNTIME_STACK, fit_to_runtime
 
 logger = logging.getLogger(__name__)
 
 MAX_PARALLEL_CALLS = 3
 
 # ── Default tech stack ──────────────────────────────────────────────────────────
-DEFAULT_TECH_STACK: dict[str, str] = {
-    "backend":  "FastAPI (Python 3.12)",
-    "frontend": "React 18 + TypeScript",
-    "database": DEFAULT_DATABASE,
-    "cache":    "Redis 7",
-    "infra":    "Docker + nginx (reverse proxy)",
-}
+# The Runtime stack (core.stack): the only stack Runtime verification can run.
+DEFAULT_TECH_STACK: dict[str, str] = dict(RUNTIME_STACK)
 
 # ── Keyword → canonical technology name ─────────────────────────────────────────
 # Used by TechStackResolver.from_srs() to detect user intent from the SRS text.
@@ -188,9 +185,9 @@ class TechStackResolver:
           2. Store preferences
           3. DEFAULT_TECH_STACK
 
-        The unsupported-database policy lives here and nowhere else: a database
-        missing from the supported-database table is replaced by
-        DEFAULT_DATABASE, and the substitution is recorded as an assumption.
+        The merged stack is then fitted to the Runtime stack (core.stack): a
+        layer naming another technology is replaced, an extra layer (cache,
+        infra, ...) is dropped, and each change is recorded as an assumption.
         """
         stack: dict[str, str] = {**DEFAULT_TECH_STACK}
 
@@ -210,32 +207,25 @@ class TechStackResolver:
                 len(srs_prefs), list(srs_prefs.keys()),
             )
 
-        assumptions: list[str] = []
-        requested_db = stack.get("database", "")
-        if not is_supported_database(requested_db):
-            if requested_db:
-                assumptions.append(f"{requested_db} is not supported; using {DEFAULT_DATABASE}")
-                logger.warning("[TechStackResolver] %s", assumptions[-1])
-            stack["database"] = DEFAULT_DATABASE
-
-        return ResolvedStack(stack, assumptions)
+        fitted, assumptions = fit_to_runtime(stack)
+        for assumption in assumptions:
+            logger.warning("[TechStackResolver] %s", assumption)
+        return ResolvedStack(fitted, assumptions)
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────────
 def merge_tech_stack(resolved: dict[str, str], llm_proposed: dict[str, str]) -> dict[str, str]:
-    """Merge the LLM's proposed stack under the resolver's: the resolver always wins.
+    """The resolved stack, unchanged: the LLM's proposed layers are dropped.
 
-    LLM layer names are compared case- and whitespace-insensitively, so e.g.
-    "Database" cannot sit next to a resolved "database". LLM layers with blank
-    values are dropped.
+    The resolved stack is the Runtime stack, which is complete: the container
+    runs one FastAPI process with SQLite, so an extra layer the LLM proposes
+    (a queue, a worker, a proxy, another framework) could not run there.
     """
-    resolved_layers = {layer.strip().lower() for layer in resolved}
-    merged: dict[str, str] = {}
-    for layer, tech in llm_proposed.items():
-        key = layer.strip().lower()
-        if key and key not in resolved_layers and tech.strip():
-            merged[key] = tech.strip()
-    return {**merged, **resolved}
+    dropped = {layer: tech for layer, tech in llm_proposed.items()
+               if str(tech).strip() and resolved.get(layer.strip().lower()) != str(tech).strip()}
+    if dropped:
+        logger.info("[ArchitectureAgent] dropped LLM-proposed stack layers: %s", dropped)
+    return dict(resolved)
 
 
 def _bullet_list(items: list[str]) -> str:
@@ -395,7 +385,7 @@ _BASE_SYSTEM = (
 
 CORE_ARCH_SYSTEM = _BASE_SYSTEM + """
 Your tasks for the given software requirement specification (SRS):
-1. The "Resolved Tech Stack" table is FINAL — do not change, repeat, or override any layer it lists. In "tech_stack", include ONLY additional layers the table does not specify that this system genuinely needs (e.g. message queue, search engine, object storage). If no extra layer is needed, return an empty object.
+1. The "Resolved Tech Stack" table is FINAL and COMPLETE — do not change, repeat, or add to it. The app runs as ONE FastAPI process with SQLite and a plain HTML/CSS/JavaScript frontend served by that process: plan no message queue, background worker, cache server, reverse proxy, container or other service. Return "tech_stack" as an empty object.
 2. List every high-level service/component the system needs (e.g. AuthService, BoardService, NotificationService, APIGateway, etc.). Be exhaustive.
 3. Define security requirements (auth strategy, RBAC roles, data encryption, rate limiting, CORS policy, secrets management).
 
@@ -669,12 +659,11 @@ if __name__ == "__main__":
     # ── TechStackResolver.resolve — SRS overrides default ──────────────────────
     state = ProjectState(project_id="arch-test", project_name="arch-test")
     state.requirements = srs
-    resolved = TechStackResolver.resolve(state).stack
-    assert resolved["backend"]  == detected["backend"],  "FAIL: SRS backend pref not applied"
-    assert resolved["database"] == detected["database"], "FAIL: SRS database pref not applied"
-    # Layers without SRS opinion fall through to DEFAULT_TECH_STACK
-    assert "cache" in resolved, "FAIL: cache layer should fall through to default"
-    print("[PASS] TechStackResolver.resolve — SRS overrides, defaults fill gaps")
+    resolved, assumptions = TechStackResolver.resolve(state)
+    assert resolved == DEFAULT_TECH_STACK, "FAIL: resolved stack should be the Runtime stack"
+    assert any("PostgreSQL" in a for a in assumptions), "FAIL: PostgreSQL substitution not recorded"
+    assert any("React" in a for a in assumptions),      "FAIL: React substitution not recorded"
+    print("[PASS] TechStackResolver.resolve — fitted to the Runtime stack, substitutions recorded")
 
     # ── _validated_contracts ────────────────────────────────────────────────────
     raw_contracts = [

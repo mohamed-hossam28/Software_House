@@ -13,7 +13,9 @@ from typing import Any
 from agents.coding_loop import CodingAgent, CodingProfile, FileContext, filter_api_contracts_by_relevance
 from agents.schemas.frontend import FrontendSchema
 
-DEFAULT_FRONTEND_TECH = "React 18 + TypeScript"
+from core.stack import RUNTIME_FRONTEND
+
+DEFAULT_FRONTEND_TECH = RUNTIME_FRONTEND
 
 _STYLE_EXTENSIONS = (".css", ".scss", ".sass", ".less")
 

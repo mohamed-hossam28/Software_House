@@ -16,7 +16,9 @@ from agents.schemas.backend import BackendSchema
 from core.entity_contract import render_entity_contract
 from core.state import APIContract, PersistenceContract, backend_persistence_rules, render_persistence_contract
 
-DEFAULT_BACKEND_TECH = "FastAPI (Python 3.12)"
+from core.stack import RUNTIME_BACKEND
+
+DEFAULT_BACKEND_TECH = RUNTIME_BACKEND
 
 
 def _backend_tech(arch: Any) -> str:
