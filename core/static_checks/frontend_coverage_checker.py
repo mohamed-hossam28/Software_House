@@ -25,7 +25,9 @@ make the call, so Integration's repair-by-owner path hands it to the frontend
 agent; when the manifest plans no frontend file the finding stays file-less
 and fails the run honestly. A run with no frontend at all (no planned
 frontend file and no JavaScript) is not checked. Contracts not marked
-`used_by_frontend` are never required.
+`used_by_frontend` are never required, nor is GET of the page itself (/ or
+/index.html), which the browser loads rather than a script fetching it.
+missing_route reads the route back out of a finding (Runtime coverage uses it).
 
 Calls whose URL cannot be resolved statically are not seen, so a route the
 frontend reaches only through such a call is reported; Integration's repair
@@ -101,6 +103,14 @@ _MESSAGE_RE = re.compile(r"^No frontend call to (\S+) (\S+) was found")
 _METHOD_WORDS = re.compile(r"\b(get|post|put|patch|delete)\b", re.IGNORECASE)
 
 
+def missing_route(finding: StaticFinding) -> tuple[str, str] | None:
+    """(METHOD, contract path) a frontend coverage finding says no call reaches; None for any other finding."""
+    if finding.check != "frontend_coverage":
+        return None
+    match = _MESSAGE_RE.match(finding.message)
+    return (match.group(1).upper(), match.group(2)) if match else None
+
+
 def coverage_evidence_problem(finding: StaticFinding, evidence: str) -> str:
     """Why *evidence* does not show the call a coverage finding says is missing; "" when it does.
 
@@ -109,10 +119,10 @@ def coverage_evidence_problem(finding: StaticFinding, evidence: str) -> str:
     TODOS_URL counts), and name the route's method, except that GET may go
     unnamed when no other method is named, since fetch defaults to GET.
     """
-    match = _MESSAGE_RE.match(finding.message)
-    if match is None:
+    route = missing_route(finding)
+    if route is None:
         return ""
-    method, path = match.group(1).upper(), match.group(2)
+    method, path = route
     if "(" not in evidence:
         return f"evidence {evidence!r} is not a call"
     literals = [seg for seg in path.split("/") if seg and not seg.startswith("{")]
@@ -124,14 +134,24 @@ def coverage_evidence_problem(finding: StaticFinding, evidence: str) -> str:
     return f"evidence {evidence!r} does not show a {method} call"
 
 
+#: Paths of the page itself: the browser loads them, no script fetches them.
+_PAGE_PATHS = frozenset({"/", "/index.html"})
+
+
 def _required_contracts(architecture: Any) -> list[tuple[str, str]]:
-    """(METHOD, path as written) for each contract marked used_by_frontend."""
+    """(METHOD, path as written) for each contract marked used_by_frontend.
+
+    GET of the page itself (/ or /index.html) is never required, even when
+    marked used_by_frontend: the browser loads it, so no frontend call exists.
+    """
     required: list[tuple[str, str]] = []
     for contract in getattr(architecture, "api_contracts", None) or []:
         if not getattr(contract, "used_by_frontend", False):
             continue
         method = str(getattr(contract, "method", "") or "").upper()
         path = str(getattr(contract, "path", "") or "")
+        if method == "GET" and (path.rstrip("/") or "/") in _PAGE_PATHS:
+            continue
         if method and normalize_path(path):
             required.append((method, path))
     return required

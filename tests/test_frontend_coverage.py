@@ -354,3 +354,25 @@ class TestMergedOptions:
         js = ASSIGN_HELPER_JS.replace("method: 'PATCH'", "method: 'PUT'")
         findings = coverage({APP_JS: js}, contracts=PLAIN_TODO_CONTRACTS)
         assert len(findings) == 1 and "PATCH /todos/{id}" in findings[0].message
+
+
+class TestPageRoute:
+    """The route that serves the page is loaded by the browser, not fetched by a script.
+
+    Run proj_3615854086 failed its static checks on "No frontend call to GET /",
+    a call no frontend can make.
+    """
+
+    def test_get_root_marked_used_by_frontend_is_not_required(self):
+        contracts = [("GET", "/", True), *TODO_CONTRACTS]
+        messages = [f.message for f in coverage({APP_JS: FULL_JS}, contracts=contracts)]
+        assert messages == []
+
+    def test_get_index_html_marked_used_by_frontend_is_not_required(self):
+        contracts = [("GET", "/index.html", True), *TODO_CONTRACTS]
+        assert coverage({APP_JS: FULL_JS}, contracts=contracts) == []
+
+    def test_other_routes_are_still_required(self):
+        contracts = [("GET", "/", True), *TODO_CONTRACTS]
+        messages = [f.message for f in coverage({APP_JS: GET_ONLY_JS}, contracts=contracts)]
+        assert len(messages) == 2 and not any("GET / " in m for m in messages)
