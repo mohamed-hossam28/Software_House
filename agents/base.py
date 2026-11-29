@@ -284,34 +284,54 @@ class BaseAgent(ABC):
     def _strip_fences(text: str) -> str:
         """Remove the markdown code fence wrapping a reply (```json ... ```).
 
-        Only a fence that opens before the JSON does wraps it: a fence inside a
-        JSON string (a README's own code block) is content. The wrapped part
-        runs to the LAST closing fence, so an inner fence never cuts it short;
-        the string-aware JSON scan drops anything after the JSON itself.
+        Only a fence that is not inside a JSON value wraps the reply: a fence
+        inside a JSON string (a README's own code block) is content. Braces in
+        prose before the fence (`PATCH /todos/{id}`, an inline `{"a": 1}`) do
+        not count: only a JSON-looking value still open at the fence makes the
+        fence content. The wrapped part runs to the LAST closing fence, so an
+        inner fence never cuts it short; the string-aware JSON scan drops
+        anything after the JSON itself.
         """
         opening = re.search(r"```[a-zA-Z]*", text)
-        brackets = [i for i in (text.find("{"), text.find("[")) if i != -1]
-        if opening is None or (brackets and min(brackets) < opening.start()):
+        if opening is None:
             return text
+        fence = opening.start()
+        i = 0
+        while i < fence:
+            if text[i] in "{[" and BaseAgent._looks_like_json_start(text, i):
+                end = BaseAgent._json_value_end(text, i)
+                if end is None or end > fence:
+                    return text  # the fence sits inside this JSON value
+                i = end
+            else:
+                i += 1
         inner = text[opening.end():]
         closing = inner.rfind("```")
         return inner[:closing] if closing != -1 else inner
 
     @staticmethod
-    def _extract_raw_json(text: str, bracket: str = "{") -> str:
-        """
-        Extract the first balanced JSON object or array from *text*.
+    def _looks_like_json_start(text: str, i: int) -> bool:
+        """Whether the bracket at *i* opens JSON rather than prose.
 
-        Uses a bracket-counting scan instead of a greedy regex so that
-        `{"a":1} some trailing text {"b":2}` correctly returns `{"a":1}`.
+        `{` must be followed by a key or `}`; `[` by a value. So a URL
+        placeholder like `{id}` or a checkbox like `[x]` is prose.
         """
-        open_b  = bracket
-        close_b = "}" if bracket == "{" else "]"
-        start   = text.find(open_b)
-        if start == -1:
-            kind = "object" if bracket == "{" else "array"
-            raise ValueError(f"No JSON {kind} found in response:\n{text[:300]}")
+        rest = text[i + 1:].lstrip()
+        if not rest:
+            return False
+        if text[i] == "{":
+            return rest[0] in '"}'
+        return rest[0] in '{["-0123456789' or rest.startswith(("true", "false", "null"))
 
+    @staticmethod
+    def _json_value_end(text: str, start: int) -> int | None:
+        """Index just past the balanced value opening at *start*, or None if it never closes.
+
+        The scan is string-aware, so brackets and fences inside JSON strings
+        do not count.
+        """
+        open_b = text[start]
+        close_b = "}" if open_b == "{" else "]"
         depth = 0
         in_string = False
         escape = False
@@ -333,10 +353,31 @@ class BaseAgent(ABC):
             elif ch == close_b:
                 depth -= 1
                 if depth == 0:
-                    return text[start : i + 1]
+                    return i + 1
+        return None
 
-        # Unbalanced — return from start to end and let the parser try
-        return text[start:]
+    @staticmethod
+    def _extract_raw_json(text: str, bracket: str = "{") -> str:
+        """
+        Extract the first balanced JSON object or array from *text*.
+
+        Uses a bracket-counting scan instead of a greedy regex so that
+        `{"a":1} some trailing text {"b":2}` correctly returns `{"a":1}`.
+        It starts at the first JSON-looking bracket, so prose such as
+        `/todos/{id}` before the JSON is skipped; with none, at the first
+        bracket, so json_repair can still try unquoted keys.
+        """
+        candidates = [i for i, ch in enumerate(text) if ch == bracket]
+        if not candidates:
+            kind = "object" if bracket == "{" else "array"
+            raise ValueError(f"No JSON {kind} found in response:\n{text[:300]}")
+        start = next(
+            (i for i in candidates if BaseAgent._looks_like_json_start(text, i)),
+            candidates[0],
+        )
+        end = BaseAgent._json_value_end(text, start)
+        # Unbalanced: return from start to end and let the parser try
+        return text[start:end] if end is not None else text[start:]
 
     @staticmethod
     def _try_parse(raw: str, expect_type: type):

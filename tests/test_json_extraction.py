@@ -146,3 +146,49 @@ def test_validated_extraction_keeps_a_fenced_code_value_whole():
     agent = Probe.__new__(Probe)
     data = agent.extract_json_and_validate(reply, CodeReply)
     assert data["code"] == README_WITH_FENCE
+
+
+# Prose before a fenced reply may hold its own braces or brackets: run
+# proj_3615854086 lost two app.js repairs because "`PATCH /todos/{id}`" in the
+# explanation was read as the JSON, and the fenced reply was never parsed.
+FENCED_REPAIR = '```json\n{"filepath": "output/frontend/app.js", "code": "x"}\n```'
+
+
+def test_prose_with_a_path_placeholder_before_the_fence_still_parses():
+    reply = "I fixed finding 2 by adding a checkbox that sends `PATCH /todos/{id}`.\n\n" + FENCED_REPAIR
+    assert BaseAgent.extract_json(reply) == {"filepath": "output/frontend/app.js", "code": "x"}
+
+
+def test_prose_with_inline_json_before_the_fence_returns_the_fenced_reply():
+    reply = 'It now sends `{"completed": true}` on toggle.\n\n' + FENCED_REPAIR
+    assert BaseAgent.extract_json(reply)["filepath"] == "output/frontend/app.js"
+
+
+def test_prose_with_brackets_before_the_fence_still_parses():
+    reply = "- [x] finding 1\n- [ ] finding 2 (see items[0])\n\n" + FENCED_REPAIR
+    assert BaseAgent.extract_json(reply)["code"] == "x"
+
+
+def test_prose_with_braces_then_fenced_reply_holding_a_fence_is_not_truncated():
+    import json as _json
+    reply = "Updated `GET /todos/{id}` docs.\n\n```json\n" + _json.dumps({"code": README_WITH_FENCE}) + "\n```"
+    assert BaseAgent.extract_json(reply)["code"] == README_WITH_FENCE
+
+
+def test_unfenced_reply_after_prose_with_braces_keeps_its_inner_fence():
+    import json as _json
+    reply = "Route `/todos/{id}` fixed:\n" + _json.dumps({"code": README_WITH_FENCE})
+    assert BaseAgent.extract_json(reply)["code"] == README_WITH_FENCE
+
+
+def test_batch_reply_with_braces_in_prose_before_the_fence_still_parses():
+    from agents.base import BaseAgent as BA
+
+    class _Stub(BA):
+        def system_prompt(self) -> str:
+            return ""
+        def __init__(self, *args, **kwargs):
+            object.__init__(self)
+
+    reply = 'Both files use `/todos/{id}`.\n\n```json\n[{"filepath": "a.py", "code": "x = 1"}]\n```'
+    assert _Stub()._parse_batch_response(reply) == [{"filepath": "a.py", "code": "x = 1"}]
