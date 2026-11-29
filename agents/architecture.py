@@ -25,7 +25,13 @@ from pydantic import ValidationError
 
 from .base import BaseAgent
 from agents.utils import as_list
-from core.entity_contract import FIELD_TYPES
+from core.entity_contract import (
+    FIELD_TYPES,
+    Entity,
+    render_entity_contract,
+    uuid_contract_ids,
+    uuid_entity_ids,
+)
 from core.state import ProjectState, ArchData, SRSData, APIContract, APIErrorCase, classify_complexity, build_persistence_contract, persistence_mandate, DEFAULT_DATABASE, is_supported_database
 
 logger = logging.getLogger(__name__)
@@ -277,6 +283,17 @@ def _validated_contracts(raw: Any) -> list[APIContract]:
     return valid
 
 
+def _validated_entities(raw: Any) -> list[Entity]:
+    """Parse raw LLM entities into Entity objects; an invalid one is skipped with a warning."""
+    entities: list[Entity] = []
+    for i, item in enumerate(raw if isinstance(raw, list) else []):
+        try:
+            entities.append(item if isinstance(item, Entity) else Entity.model_validate(item))
+        except ValidationError as exc:
+            logger.warning("[ArchitectureAgent] entity[%d] is invalid — skipped: %s", i, exc)
+    return entities
+
+
 def _success_status(raw: Any) -> int:
     """The route's 2xx success status; anything else falls back to 200."""
     try:
@@ -399,6 +416,9 @@ Your task: produce
    Each field's "type" MUST be one of: """ + " | ".join(FIELD_TYPES) + """.
    Give every entity exactly one primary-key field; use "max_length" only for "str"
    and "default" (as a string) only when the field has one.
+   Ids are ALWAYS UUIDs: every entity's primary key is a field named "id" of type
+   "uuid", and every field that references another entity's id (a foreign key such
+   as "user_id") is "uuid" too. Never use "int" for an id.
 Return JSON:
 {"database_schema_overview": "<multiline string: entity → related entities>",
  "entities": [
@@ -414,6 +434,11 @@ API_CONTRACTS_SYSTEM = _BASE_SYSTEM + """
 Your task: list every REST API endpoint the backend must expose.
 Tag each endpoint with an owner_component from the system_components list.
 Include realistic request_body and response_body shapes (field names + types as strings).
+Entity data uses exactly the fields and types of the Entity Contract you are given.
+Ids are ALWAYS UUIDs: every "id" field and every field naming another entity's id
+(e.g. "user_id") has type "uuid" in request_body and response_body, a by-id path
+parameter such as {id} is a UUID string, and a malformed id fails with 422 ("the id
+is not a valid UUID"). Never use "int" for an id.
 For every endpoint also give:
 - "success_status": the 2xx status it returns on success (e.g. 200 read/update, 201 create, 204 delete).
 - "errors": every way it fails, each a 4xx/5xx "status" plus the "condition" when it happens
@@ -519,10 +544,12 @@ class ArchitectureAgent(BaseAgent):
                 state.log_error(self.name, f"db_schema_overview sub-call failed: {exc}")
 
     def _call_api_contracts(self, srs_summary_text: str, tech_stack: dict, components: list,
-                            results: dict, lock: Lock, state: ProjectState) -> None:
+                            results: dict, lock: Lock, state: ProjectState,
+                            entities: list[Entity] | None = None) -> None:
         context = (
             f"## System Components\n" +
             "\n".join(f"- {c}" for c in components) + "\n\n" +
+            render_entity_contract(entities or []) + "\n\n" +
             srs_summary_text + "\n```json\n"
         )
         try:
@@ -576,6 +603,8 @@ class ArchitectureAgent(BaseAgent):
         results["tech_stack"] = merged_stack
 
         srs_summary_text = _srs_summary_block(ps.requirements, merged_stack)
+        # Ids are always UUIDs; the API call codes against these exact entities.
+        entities = uuid_entity_ids(_validated_entities(results.get("entities", [])))
 
         # ── ROUND 2: Call C (API Contracts) [Waits for Round 1] ───────────────
         logger.info("[ArchitectureAgent] ── Round 2/2 (1 call: API Contracts) ──")
@@ -586,14 +615,17 @@ class ArchitectureAgent(BaseAgent):
             results,
             state_lock,
             ps,
+            entities,
         )
 
         ps.architecture = ArchData(
             tech_stack               = merged_stack,
             system_components        = as_list(results.get("system_components", [])),
-            api_contracts            = with_health_route(_validated_contracts(results.get("api_contracts", []))),
+            api_contracts            = with_health_route(
+                uuid_contract_ids(_validated_contracts(results.get("api_contracts", [])))
+            ),
             database_schema_overview = str(results.get("database_schema_overview", "")).strip(),
-            entities                 = results.get("entities", []),
+            entities                 = entities,
             security_requirements    = as_list(results.get("security_requirements", [])),
             deployment_strategy      = "",
             diagrams                 = [],

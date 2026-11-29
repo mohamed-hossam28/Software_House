@@ -158,3 +158,50 @@ def render_entity_contract(entities: list[Entity]) -> str:
         lines.append(f"### {entity.name} (table `{entity.table}`)")
         lines.extend(_render_field(f) for f in entity.fields)
     return "\n".join(lines)
+
+
+# ── ids are always UUIDs ─────────────────────────────────────────────────────
+#
+# Every id is a UUID: each entity's primary key, every field naming an id
+# (`id`, `user_id`, `todoId`), and the same fields in the API contracts'
+# request and response bodies. The architecture forces this after its LLM
+# calls, so the Entity Contract and the API contracts cannot disagree on an
+# id's type (one said uuid, the other int, in run proj_3425973935).
+
+#: The field type every id has.
+ID_TYPE = "uuid"
+
+_CAMEL_ID_RE = re.compile(r"[a-z0-9](Id|ID)$")
+
+
+def is_id_field(name: str) -> bool:
+    """True for a field naming an id: `id`, `user_id`, `todoId`, `parentID`."""
+    name = name or ""
+    return name.lower() == "id" or name.lower().endswith("_id") or bool(_CAMEL_ID_RE.search(name))
+
+
+def uuid_entity_ids(entities: list[Entity]) -> list[Entity]:
+    """*entities* with every primary key and id-named field typed uuid."""
+    fixed: list[Entity] = []
+    for entity in entities:
+        fields = [
+            f.model_copy(update={"type": ID_TYPE, "max_length": None})
+            if (f.primary_key or is_id_field(f.name)) and f.type != ID_TYPE else f
+            for f in entity.fields
+        ]
+        fixed.append(entity.model_copy(update={"fields": fields}))
+    return fixed
+
+
+def uuid_contract_ids(contracts: list) -> list:
+    """API *contracts* with every id-named request/response body field typed uuid."""
+    def body(fields: dict[str, str]) -> dict[str, str]:
+        return {name: ID_TYPE if is_id_field(name) else kind for name, kind in fields.items()}
+
+    return [
+        c.model_copy(update={
+            "request_body": body(c.request_body or {}),
+            "response_body": body(c.response_body or {}),
+        })
+        for c in contracts
+    ]
