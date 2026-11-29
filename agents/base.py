@@ -282,9 +282,20 @@ class BaseAgent(ABC):
 
     @staticmethod
     def _strip_fences(text: str) -> str:
-        """Remove markdown code fences (```json ... ```) and return inner content."""
-        fenced = re.search(r"```(?:json)?\s*([\s\S]+?)```", text)
-        return fenced.group(1) if fenced else text
+        """Remove the markdown code fence wrapping a reply (```json ... ```).
+
+        Only a fence that opens before the JSON does wraps it: a fence inside a
+        JSON string (a README's own code block) is content. The wrapped part
+        runs to the LAST closing fence, so an inner fence never cuts it short;
+        the string-aware JSON scan drops anything after the JSON itself.
+        """
+        opening = re.search(r"```[a-zA-Z]*", text)
+        brackets = [i for i in (text.find("{"), text.find("[")) if i != -1]
+        if opening is None or (brackets and min(brackets) < opening.start()):
+            return text
+        inner = text[opening.end():]
+        closing = inner.rfind("```")
+        return inner[:closing] if closing != -1 else inner
 
     @staticmethod
     def _extract_raw_json(text: str, bracket: str = "{") -> str:

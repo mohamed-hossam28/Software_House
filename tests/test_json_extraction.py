@@ -105,3 +105,44 @@ def test_parse_metadata_handles_bad_manifest_values():
     assert len(classes3) == 1
     assert classes3[0].name == "users"
     assert [a.name for a in classes3[0].arguments] == ["id"]
+
+
+# A code value holding its own ``` block must survive extraction: run
+# proj_3425973935's README was cut at its "## Project layout" code block.
+README_WITH_FENCE = "# App\n\n## Layout\n\n```\noutput/\n  main.py\n```\n\n## Run\n\nuvicorn main:app\n"
+
+
+def test_fenced_reply_whose_code_holds_a_fence_is_not_truncated():
+    import json as _json
+    reply = "```json\n" + _json.dumps({"code": README_WITH_FENCE, "classes": []}, indent=2) + "\n```"
+    assert BaseAgent.extract_json(reply)["code"] == README_WITH_FENCE
+
+
+def test_unfenced_reply_whose_code_holds_a_fence_is_not_truncated():
+    import json as _json
+    reply = _json.dumps({"code": README_WITH_FENCE})
+    assert BaseAgent.extract_json(reply)["code"] == README_WITH_FENCE
+
+
+def test_prose_then_fenced_reply_still_parses():
+    reply = 'Here it is:\n```json\n{"a": 1}\n```\nDone.'
+    assert BaseAgent.extract_json(reply) == {"a": 1}
+
+
+def test_validated_extraction_keeps_a_fenced_code_value_whole():
+    import json as _json
+    from pydantic import BaseModel
+
+    class CodeReply(BaseModel):
+        code: str
+
+    reply = "```json\n" + _json.dumps({"code": README_WITH_FENCE}) + "\n```"
+    class Probe(BaseAgent):
+        system_prompt = "probe"
+
+        def _work(self, ps):
+            pass
+
+    agent = Probe.__new__(Probe)
+    data = agent.extract_json_and_validate(reply, CodeReply)
+    assert data["code"] == README_WITH_FENCE
