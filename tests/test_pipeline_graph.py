@@ -183,9 +183,11 @@ def test_readme_is_written_after_integration_from_the_repaired_files(workspace, 
     assert REPAIRED_ROUTES in request.user_message
     assert BROKEN_ROUTES not in request.user_message
     # The run convention: uvicorn serves the frontend; never http.server or opening index.html.
-    assert "uvicorn main:app" in request.user_message
     assert "http.server" in request.user_message
-    assert (tmp_path / README).read_text(encoding="utf-8") == README_REPLY["code"].strip()
+    readme = (tmp_path / README).read_text(encoding="utf-8")
+    assert README_REPLY["code"].strip().splitlines()[0] in readme
+    # The pipeline adds the fixed run steps: venv, install, uvicorn.
+    assert "python -m venv .venv" in readme and "uvicorn main:app" in readme
     # The coding agents ran before integration: none of them asked for the README.
     assert not [r for r in providers.backend.requests if README in r.files]
 
