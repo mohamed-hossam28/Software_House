@@ -714,19 +714,53 @@ def _options_spec(expr: Any, params: list[str | None], default: str) -> _MethodS
     """Spec for a fetch-style options argument (object literal or forwarded parameter)."""
     if expr is None:
         return ("literal", default)
+    if expr.type == "LogicalExpression" and expr.operator in ("||", "??"):
+        return _options_spec(expr.left, params, default)      # `options || {}`
     if expr.type == "Identifier" and expr.name in params:
         return ("options", params.index(expr.name), default)
+    if _is_object_assign(expr):
+        # Object.assign(defaults, options, ...): later sources win, like spreads.
+        spec: _MethodSpec = ("literal", default)
+        for source in expr.arguments or []:
+            spec = _merge_options(spec, source, params, default)
+        return spec
     if expr.type != "ObjectExpression":
         return ("literal", default)
-    spec: _MethodSpec = ("literal", default)
+    spec = ("literal", default)
     for prop in expr.properties or []:
         if prop.type == "SpreadElement":
-            arg = prop.argument
-            if arg.type == "Identifier" and arg.name in params:
-                current = spec[1] if spec[0] == "literal" else spec[2]
-                spec = ("options", params.index(arg.name), current)
+            spec = _merge_options(spec, prop.argument, params, default)
         elif _key_name(getattr(prop, "key", None)) == "method":
             spec = _method_value_spec(prop.value, params, default) or spec
+    return spec
+
+
+def _is_object_assign(expr: Any) -> bool:
+    callee = getattr(expr, "callee", None) if expr.type == "CallExpression" else None
+    return (
+        callee is not None
+        and callee.type == "MemberExpression"
+        and not callee.computed
+        and callee.object.type == "Identifier"
+        and callee.object.name == "Object"
+        and _key_name(callee.property) == "assign"
+    )
+
+
+def _merge_options(spec: _MethodSpec, source: Any, params: list[str | None], default: str) -> _MethodSpec:
+    """*spec* after merging options *source* (a spread or Object.assign argument) into it."""
+    current = spec[1] if spec[0] == "literal" else spec[2]
+    if source.type == "LogicalExpression" and source.operator in ("||", "??"):
+        source = source.left                                   # `...(options || {})`
+    if source.type == "Identifier" and source.name in params:
+        return ("options", params.index(source.name), current)
+    if source.type == "ObjectExpression":
+        merged = _options_spec(source, params, current)
+        has_method = any(
+            _key_name(getattr(p, "key", None)) == "method" or p.type == "SpreadElement"
+            for p in source.properties or []
+        )
+        return merged if has_method else spec
     return spec
 
 

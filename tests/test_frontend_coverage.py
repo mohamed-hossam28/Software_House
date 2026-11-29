@@ -318,3 +318,39 @@ class TestTargetSelection:
         manifest = make_manifest(other, css)
         findings = coverage({css: "", other: ""}, manifest)
         assert len(findings) == 3 and all(f.file == css for f in findings)
+
+
+# Run of 2026-11-29's shape: the helper merges its options parameter into
+# defaults with Object.assign (and `options || {}`), so call sites set the method.
+ASSIGN_HELPER_JS = """
+(function () {
+  var TODOS_URL = (window.APP_CONFIG && window.APP_CONFIG.API_BASE || '') + '/todos';
+  async function request(url, options) {
+    var opts = Object.assign({ headers: { 'Accept': 'application/json' } }, options || {});
+    return fetch(url, opts);
+  }
+  request(TODOS_URL, { method: 'GET' });
+  request(TODOS_URL, { method: 'POST', body: '{}' });
+  request(TODOS_URL + '/' + encodeURIComponent(1), {
+    method: 'PATCH',
+  });
+  request(TODOS_URL + '/' + encodeURIComponent(2), { method: 'DELETE' });
+})();
+"""
+
+
+class TestMergedOptions:
+    def test_object_assign_options_helper_covers_all_routes(self):
+        assert coverage({APP_JS: ASSIGN_HELPER_JS}, contracts=PLAIN_TODO_CONTRACTS) == []
+
+    def test_spread_with_fallback_options_helper_reads_the_method(self):
+        js = ASSIGN_HELPER_JS.replace(
+            "Object.assign({ headers: { 'Accept': 'application/json' } }, options || {})",
+            "{ headers: {}, ...(options || {}) }",
+        )
+        assert coverage({APP_JS: js}, contracts=PLAIN_TODO_CONTRACTS) == []
+
+    def test_merged_options_still_require_the_method(self):
+        js = ASSIGN_HELPER_JS.replace("method: 'PATCH'", "method: 'PUT'")
+        findings = coverage({APP_JS: js}, contracts=PLAIN_TODO_CONTRACTS)
+        assert len(findings) == 1 and "PATCH /todos/{id}" in findings[0].message
