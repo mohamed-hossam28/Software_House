@@ -17,7 +17,7 @@ import logging
 from agents.base import BaseAgent
 from agents.integration import IntegrationAgent
 from agents.test import TestAgent
-from core.acceptance import AcceptanceScenario, requirement_ids
+from core.acceptance import AcceptanceScenario, long_string_lengths, requirement_ids
 from core.runtime.repair import RepairResult, RuntimeFailure, Triage, contract_entries_for
 from core.state import ProjectState, TriageVerdict
 
@@ -28,7 +28,8 @@ _TRIAGE_SYSTEM_PROMPT = (
     "A generated app was run and one check against it failed. Judge whether the CODE "
     "is wrong (it breaks the API contract or the requirement) or the SCENARIO is wrong "
     "(the test expects something the contract and the requirement do not say). The API "
-    "contract is the source of truth. When unsure, answer code. Reply with a single JSON "
+    "contract is the source of truth. When a length matters, use the exact lengths "
+    "listed under String lengths instead of counting. When unsure, answer code. Reply with a single JSON "
     'object: {"verdict": "code" | "scenario", "reason": "<one or two sentences>", '
     '"file": "<the generated file most likely at fault, or empty>"}.'
 )
@@ -62,6 +63,10 @@ def build_triage_request(ps: ProjectState, failure: RuntimeFailure) -> str:
         requirement = requirement_ids(ps.requirements).get(scenario.requirement, "(unknown requirement)")
         lines += ["", "## Requirement", f"{scenario.requirement}: {requirement}",
                   "", "## Scenario", json.dumps(scenario.model_dump(mode="json"), indent=2)]
+        lengths = long_string_lengths(scenario)
+        if lengths:
+            lines += ["", "## String lengths (exact, counted by the pipeline: do not recount)",
+                      *(f"- {line}" for line in lengths)]
     else:
         lines += ["", "## Scenario", "(none: this is a Smoke check, so the verdict is code)"]
     return "\n".join(lines)

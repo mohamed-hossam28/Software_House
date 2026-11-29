@@ -20,6 +20,11 @@ Agreed scenario shape:
                 "expect": {"status": 200, "fields": {"completed": true}},
                 "save": {"todo_id": "id"}}]}
 
+A body or expected-field value `{"$repeat": "a", "times": 200}` is expanded
+into the exact string ("a" 200 times) when the scenario is parsed, so a
+scenario never has to spell out a long string by hand; long_string_lengths
+lists the exact lengths of a scenario's long strings for whoever judges it.
+
 A `{name}` segment in a step's path, or in a header value (e.g.
 `{"Authorization": "Bearer {token}"}`), is a value saved by an earlier step. In a
 body, only a string that is exactly `{name}` is checked as one (the runner
@@ -56,10 +61,44 @@ def requirement_ids(srs: "SRSData") -> dict[str, str]:
     return ids
 
 
+#: The key of a repeat value: {"$repeat": "<text>", "times": <count>}.
+REPEAT_KEY = "$repeat"
+#: Largest count a repeat value may ask for.
+MAX_REPEAT = 100_000
+#: Shortest string whose length long_string_lengths reports.
+LONG_STRING = 20
+
+
+def expand_repeats(value: Any) -> Any:
+    """*value* with every well-formed repeat value replaced by its string.
+
+    A repeat value is an object with exactly the keys "$repeat" (a string) and
+    "times" (an integer from 0 to MAX_REPEAT); anything else is left alone.
+    """
+    if isinstance(value, dict):
+        times = value.get("times")
+        if (
+            set(value) == {REPEAT_KEY, "times"}
+            and isinstance(value[REPEAT_KEY], str)
+            and isinstance(times, int) and not isinstance(times, bool)
+            and 0 <= times <= MAX_REPEAT
+        ):
+            return value[REPEAT_KEY] * times
+        return {k: expand_repeats(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [expand_repeats(v) for v in value]
+    return value
+
+
 class StepExpectation(BaseModel):
     """What a step's response must be: its status, and a subset of its fields."""
     status: int = Field(ge=100, le=599)
     fields: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("fields", mode="before")
+    @classmethod
+    def _expand_repeats(cls, value: Any) -> Any:
+        return expand_repeats(value)
 
 
 class ScenarioStep(BaseModel):
@@ -69,6 +108,11 @@ class ScenarioStep(BaseModel):
     headers: dict[str, str] = Field(default_factory=dict)  # request headers; values may hold {saved_name}
     expect: StepExpectation
     save: dict[str, str] = Field(default_factory=dict)     # saved name -> response field
+
+    @field_validator("body", mode="before")
+    @classmethod
+    def _expand_repeats(cls, value: Any) -> Any:
+        return expand_repeats(value)
 
     @field_validator("call", mode="before")
     @classmethod
@@ -99,6 +143,29 @@ class AcceptanceScenario(BaseModel):
     name: str = Field(min_length=1, pattern=r"\S")
     requirement: str = Field(min_length=1, pattern=r"\S")   # e.g. "FR-004"
     steps: list[ScenarioStep] = Field(min_length=1)
+
+
+def long_string_lengths(scenario: "AcceptanceScenario", minimum: int = LONG_STRING) -> list[str]:
+    """One line per string of at least *minimum* characters in the scenario's
+    bodies and expected fields, with its exact length:
+    `step 1 body.title: 257 characters`."""
+    lines: list[str] = []
+
+    def walk(value: Any, where: str) -> None:
+        if isinstance(value, str):
+            if len(value) >= minimum:
+                lines.append(f"{where}: {len(value)} characters")
+        elif isinstance(value, dict):
+            for key, inner in value.items():
+                walk(inner, f"{where}.{key}")
+        elif isinstance(value, list):
+            for index, inner in enumerate(value):
+                walk(inner, f"{where}.{index}")
+
+    for number, step in enumerate(scenario.steps, start=1):
+        walk(step.body, f"step {number} body")
+        walk(step.expect.fields, f"step {number} expect.fields")
+    return lines
 
 
 class NotTestableRequirement(BaseModel):

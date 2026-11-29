@@ -33,6 +33,7 @@ from core.acceptance import (
     DroppedScenario,
     NotTestableRequirement,
     TestAgentOutput,
+    long_string_lengths,
     render_violations,
     requirement_ids,
     validate_scenario,
@@ -70,6 +71,9 @@ Rules:
 - "call" is "METHOD /path", with METHOD and path exactly as an API contract entry has them.
   A {{name}} path segment is a value saved by an earlier step of the same scenario.
 - "body" is the JSON request body (omit it when the call sends none).
+- Never type out a long string by hand: for a string of an exact length (e.g. a 200-character
+  title for a length limit), write {{"$repeat": "a", "times": 200}} in "body" or "expect.fields";
+  it becomes exactly that string.
 - "headers" (optional) maps a request header to its value; a value may hold {{name}} saved
   values, e.g. {{"Authorization": "Bearer {{token}}"}}.
 - "expect.status" is the exact status: the entry's success_status on success, or one of its
@@ -115,11 +119,17 @@ def build_scenarios_request(ps: ProjectState) -> str:
 
 def build_fix_request(ps: ProjectState, scenario: AcceptanceScenario, failure: str) -> str:
     """The request to fix one scenario, given why it failed."""
+    lengths = long_string_lengths(scenario)
+    length_note = (
+        "\n\n## String lengths (exact)\n" + "\n".join(f"- {line}" for line in lengths)
+        + '\nTo send a string of an exact length, write {"$repeat": "a", "times": N}.'
+        if lengths else ""
+    )
     return (
         build_inputs(ps)
         + "\n\n## Scenario to fix\n```json\n"
         + json.dumps(scenario_json(scenario), indent=2)
-        + "\n```\n\n## Why it failed\n" + failure
+        + "\n```" + length_note + "\n\n## Why it failed\n" + failure
         + "\n\n---\nReturn the fixed scenario as a single JSON object in the same shape, no prose."
     )
 
