@@ -61,31 +61,38 @@ class TestModuleWorkspacePath:
 
 
 class TestRelativeImport:
+    """The browser fetches an import specifier as written, so it keeps the extension."""
+
     def test_sibling_directory(self):
         assert relative_import(
             "output/frontend/index.html", "output/frontend/js/app.js"
-        ) == "./js/app"
+        ) == "./js/app.js"
 
     def test_same_directory(self):
         assert relative_import(
             "output/frontend/js/app.js", "output/frontend/js/api.js"
-        ) == "./api"
+        ) == "./api.js"
 
     def test_deep_from_sibling(self):
         assert relative_import(
-            "output/frontend/js/app.js", "output/frontend/js/lib/util.tsx"
-        ) == "./lib/util"
+            "output/frontend/js/app.js", "output/frontend/js/lib/util.js"
+        ) == "./lib/util.js"
 
-    def test_extension_stripped(self):
-        for ext in (".js", ".ts", ".jsx", ".tsx"):
+    def test_parent_directory(self):
+        assert relative_import(
+            "output/frontend/js/views/list.js", "output/frontend/js/api.js"
+        ) == "../api.js"
+
+    def test_extension_kept(self):
+        for ext in (".js", ".mjs", ".ts", ".jsx", ".tsx"):
             assert relative_import(
                 "output/frontend/index.html", f"output/frontend/app{ext}"
-            ) == "./app"
+            ) == f"./app{ext}"
 
     def test_backslash_separators(self):
         assert relative_import(
             "output\\frontend\\index.html", "output\\frontend\\js\\app.js"
-        ) == "./js/app"
+        ) == "./js/app.js"
 
 
 class TestWorkspaceWrite:

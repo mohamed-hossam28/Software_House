@@ -44,6 +44,8 @@ Generate the COMPLETE source code for a single frontend file plus its manifest m
 8. Do not hardcode secrets; read from environment variables or config files.
 9. The backend serves the frontend directory at `/`. HTML links its local assets with relative
    paths to the files in the manifest (href="style.css", src="app.js") — never `/static/...`.
+   There is no build step: the browser fetches each import specifier as written, so a module
+   imports another with its file extension (`from './api.js'`, never `from './api'`).
 
 Return JSON: {{"code":"<full source>","classes":[{{"name":"<class name>","arguments":[{{"name":"<param>","type":"<type>","default":""}}],"docstring":"<desc>"}}],"functions":[{{"name":"<func name>","arguments":[{{"name":"<param>","type":"<type>","default":""}}],"return_type":"<type>","docstring":"<desc>"}}]}}
 """

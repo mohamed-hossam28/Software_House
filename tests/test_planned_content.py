@@ -71,7 +71,7 @@ def test_planning_gives_barrel_files_their_re_exports_as_planned_content():
         "from app.models.todo import TodoItem\n"
     )
     assert manifest["output/frontend/src/components/index.ts"].planned_content == (
-        "export { TodoList } from './TodoList'\n"
+        "export { TodoList } from './TodoList.tsx'\n"
     )
 
 

@@ -210,3 +210,13 @@ def test_only_modules_exporting_base_or_an_entity_model_feed_create_schema():
     assert "db.base" in session
     assert "db.todo" in session
     assert "db.enums" not in session
+
+
+def test_the_frontend_import_contract_keeps_the_js_extension_the_browser_requests():
+    # The browser fetches `./todoList` as the URL /js/todoList, which 404s; only
+    # `./todoList.js` names the file the backend serves.
+    manifest = plan(skeleton("backend/", "frontend/")).code_manifest
+
+    contract = build_import_contract(manifest, "output/frontend/js/main.js")
+
+    assert "- `import { TodoList } from './todoList.js'`" in contract

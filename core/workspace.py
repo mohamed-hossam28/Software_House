@@ -122,14 +122,15 @@ def connection_module_path(contract) -> str:
 
 
 def relative_import(from_file: str, to_file: str) -> str:
-    """JS/TS relative import path from *from_file* to *to_file* (extension stripped)."""
-    to_no_ext = to_file.replace("\\", "/")
-    for ext in (".tsx", ".ts", ".jsx", ".js"):
-        if to_no_ext.endswith(ext):
-            to_no_ext = to_no_ext[: -len(ext)]
-            break
+    """JS relative import path from *from_file* to *to_file*, extension kept.
+
+    The frontend runs in the browser as plain ES modules with no build step
+    (core.stack), and a browser fetches an import specifier as a URL exactly as
+    written: `./api` is a request for `/js/api`, which 404s; `./api.js` loads.
+    """
+    target = to_file.replace("\\", "/")
     from_dir = os.path.dirname(from_file.replace("\\", "/"))
-    rel = os.path.relpath(to_no_ext, from_dir).replace("\\", "/")
+    rel = os.path.relpath(target, from_dir).replace("\\", "/")
     if not rel.startswith("."):
         rel = "./" + rel
     return rel
