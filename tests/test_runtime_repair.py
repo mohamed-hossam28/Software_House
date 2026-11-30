@@ -412,6 +412,46 @@ def test_a_browser_failure_targets_the_file_it_names_else_the_frontends_scripts(
     assert repair_targets(ps, vague, Triage(file="frontend/index.html")) == [HTML]
 
 
+def browser_404(*paths: str) -> RuntimeFailure:
+    lines = [f"GET http://127.0.0.1:8000/ in headless Chromium: {2 * len(paths)} problem(s)"]
+    lines += [f"failed request: GET http://127.0.0.1:8000{p}: net::ERR_ABORTED" for p in paths]
+    lines += [f"bad response: 404 GET http://127.0.0.1:8000{p}" for p in paths]
+    return smoke_failure("browser", message="\n".join(lines))
+
+
+def test_a_404_for_a_url_no_file_is_served_at_targets_the_files_that_import_it():
+    # The run behind this: modules imported './api' (no extension), the browser
+    # requested /js/api and got a 404, and repair kept fixing the entry module
+    # triage named, which already imported correctly.
+    ps = frontend_state()
+    ps.generated_code.frontend.update({
+        JS_MAIN: "import { list } from './list.js';\nlist();\n",
+        JS_LIST: "import { get } from './api';\nexport const list = () => get();\n",
+        HTML: '<script type="module" src="assets/js/main.js"></script>',
+    })
+    assert repair_targets(ps, browser_404("/assets/js/api"), Triage(file=JS_MAIN)) == [JS_LIST]
+
+
+def test_every_file_whose_import_or_link_names_the_missing_url_is_a_target():
+    ps = frontend_state()
+    ps.generated_code.frontend.update({
+        JS_MAIN: "import { fmt } from './format';\nimport('./lazy.js');\n",
+        JS_LIST: "export { fmt } from '../js/format';\n",
+        HTML: '<script src="/assets/js/format"></script>',
+    })
+    assert repair_targets(ps, browser_404("/assets/js/format"), Triage()) == sorted([HTML, JS_LIST, JS_MAIN])
+    assert repair_targets(ps, browser_404("/assets/js/lazy.js"), Triage()) == [JS_MAIN]
+
+
+def test_an_asset_404_for_an_unwritten_file_targets_the_page_that_links_it():
+    ps = frontend_state()
+    ps.generated_code.frontend[HTML] = '<script src="assets/js/gone.js"></script>'
+    gone = smoke_failure("frontend_assets", failures=[SmokeCheckFailure(
+        method="GET", path="/assets/js/gone.js", status=404,
+        reason="GET /assets/js/gone.js returned 404; it is linked from /")])
+    assert repair_targets(ps, gone, Triage()) == [HTML]
+
+
 def test_triages_file_is_normalised_before_it_is_matched():
     unknown_route = scenario_failure(method="GET", path="/nowhere")
     for written in ("backend/main.py", "./backend/main.py", "output\\backend\\main.py", "/backend/main.py"):

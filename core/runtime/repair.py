@@ -12,7 +12,10 @@ to repair, in this order:
      status, where the route's handler comes first;
   2. the route's handler file, from the route checker's route map;
   3. for browser-check (and asset) failures, the frontend file the failure
-     (or triage) names, else the frontend agent's script files;
+     names plus every frontend file whose import or link asks for a URL that
+     failed to load and that no file is served at (`import './api'` for a 404
+     on `/js/api`); else the file triage names; else the frontend agent's
+     script files;
   4. the requirements file(s), for install failures.
 
 Failing those, the file triage named (when it is a generated file), then the
@@ -25,6 +28,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from typing import Iterable, Protocol
+from urllib.parse import urlsplit
 
 from core.acceptance import AcceptanceScenario
 from core.state import (
@@ -38,6 +42,7 @@ from core.state import (
     TriageVerdict,
     owner_layer,
 )
+from core.static_checks.html_checker import local_links, resolve_local_link
 from core.static_checks.http_paths import normalize_path, path_shape, serves
 from core.static_checks.route_checker import extract_backend_routes, route_file_target
 from core.runtime.docker_templates import CONTAINER_OUTPUT
@@ -245,6 +250,53 @@ def frontend_files(state: ProjectState) -> list[str]:
     return owned or sorted(state.generated_code.frontend)
 
 
+#: A relative module specifier after `from` (imports and re-exports), or after
+#: `import` itself (side-effect and dynamic imports).
+_SPECIFIER_RE = re.compile(r"""(?:\bfrom|\bimport\s*\(?)\s*(['"])(\.{0,2}/[^'"\n]*)\1""")
+
+#: A browser-check problem line naming a URL that failed to load.
+_FAILED_LOAD_RE = re.compile(r"^(?:failed request|bad response):.*?(https?://\S+)", re.MULTILINE)
+
+
+def referring_files(failure: RuntimeFailure, state: ProjectState) -> list[str]:
+    """The frontend files whose import or link names a URL the browser/asset
+    failure failed to load, when no frontend file is served at that URL: the
+    files to fix are the ones asking for it (`import './api'` for `/js/api`)."""
+    smoke = failure.smoke
+    if smoke is None:
+        return []
+    frontend = frontend_files(state)
+    served = {_served_url(path) for path in frontend}
+    failed = {_url_path(url) for url in _FAILED_LOAD_RE.findall(smoke.message or "")}
+    failed |= {f.path for f in smoke.failures if f.path and f.path != "/"}
+    missing = failed - served - {"", None}
+    if not missing:
+        return []
+    generated = state.generated_code.all_files()
+    referrers = []
+    for path in frontend:
+        code = generated.get(path) or ""
+        if path.lower().endswith((".html", ".htm")):
+            refs = local_links(code)
+        else:
+            refs = [spec for _, spec in _SPECIFIER_RE.findall(code)]
+        if any(_served_url(resolve_local_link(workspace_path(path), ref)) in missing for ref in refs):
+            referrers.append(path)
+    return sorted(referrers)
+
+
+def _served_url(path: str) -> str:
+    """The URL path the backend serves a frontend workspace *path* at ('' when outside the frontend root)."""
+    rel = workspace_path(path)
+    root = FRONTEND_ROOT.rstrip("/")
+    return rel[len(root):] if rel.startswith(root + "/") else ""
+
+
+def _url_path(url: str) -> str:
+    """The path of a URL from a browser problem line, without the `:` that ends the URL there."""
+    return urlsplit(url.rstrip(":")).path.rstrip(":")
+
+
 def named_frontend_file(failure: RuntimeFailure, frontend: Iterable[str]) -> str | None:
     """The frontend file a browser/asset failure names: an asset URL or a JS error's source URL."""
     smoke = failure.smoke
@@ -291,8 +343,9 @@ def repair_targets(state: ProjectState, failure: RuntimeFailure, triage: Triage)
     if smoke is not None and smoke.check in FRONTEND_CHECKS:
         frontend = frontend_files(state)
         in_failure = named_frontend_file(failure, frontend)
-        if in_failure:
-            return [in_failure]
+        referrers = referring_files(failure, state)
+        if in_failure or referrers:
+            return list(dict.fromkeys([*([in_failure] if in_failure else []), *referrers]))
         if named and named in frontend:
             return [named]
         if frontend:
