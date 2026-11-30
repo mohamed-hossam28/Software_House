@@ -20,6 +20,8 @@ import re
 from pathlib import Path
 from typing import Callable, Optional
 
+from core.js_scan import scan_js
+
 #: Project directory that holds the real `output/` directory.
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 
@@ -313,50 +315,22 @@ def _strip_trailing_junk(code: str, filepath: str = "") -> tuple[str, bool]:
 
 
 def _balanced_js(code: str) -> str | None:
-    """String-aware brace/paren/bracket balance check — catches truncated JS output."""
+    """Brace/paren/bracket balance check that skips strings, template text,
+    comments and regex literals (see core.js_scan) — catches truncated JS output."""
+    scan = scan_js(code)
     stack: list[str] = []
     pairs = {"}": "{", ")": "(", "]": "["}
-    i, n = 0, len(code)
-    in_str: str | None = None
-    in_tmpl = False
-    while i < n:
-        ch = code[i]
-        if in_tmpl:
-            if ch == "`":
-                in_tmpl = False
-            elif ch == "\\":
-                i += 2
-                continue
-        elif in_str:
-            if ch == in_str:
-                in_str = None
-            elif ch == "\\":
-                i += 2
-                continue
-        elif ch in "\"'":
-            in_str = ch
-        elif ch == "`":
-            in_tmpl = True
-        elif ch in "{[(":
+    for ch, is_code in zip(code, scan.code):
+        if not is_code:
+            continue
+        if ch in "{[(":
             stack.append(ch)
         elif ch in "}])":
             if not stack or stack[-1] != pairs[ch]:
                 return f"unbalanced '{ch}'"
             stack.pop()
-        elif ch == "/" and i + 1 < n:
-            if code[i + 1] == "/":
-                nl = code.find("\n", i)
-                i = n if nl == -1 else nl
-            elif code[i + 1] == "*":
-                end = code.find("*/", i + 2)
-                if end == -1:
-                    return "unterminated block comment"
-                i = end + 1
-        i += 1
-    if in_tmpl:
-        return "unterminated template literal"
-    if in_str:
-        return "unterminated string literal"
+    if scan.error:
+        return scan.error
     if stack:
         return f"unclosed '{stack[-1]}'"
     return None

@@ -149,6 +149,49 @@ class TestTrailingQuoteJunk:
         assert Workspace(tmp_path).write(path, code) == expected
 
 
+class TestJsTruncationGuard:
+    """The write guard refuses truncated JS, and only truncated JS: quotes and
+    brackets inside regex literals, template text and comments are not code."""
+
+    @pytest.mark.parametrize("code", [
+        # escapeHtml, the helper a frontend's format.js was refused over three times.
+        "export function escapeHtml(s) {\n"
+        "  return String(s).replace(/[&<>\"']/g, (c) => ({'&': '&amp;', '<': '&lt;', '>': '&gt;',"
+        " '\"': '&quot;', \"'\": '&#39;'}[c]));\n"
+        "}\n",
+        "export const quote = (s) => s.replace(/'/g, '&#39;');\n",
+        "const re = /[(\\[{]/;\nconst ok = re.test('(');\n",
+        "if (!/^\\d+$/.test(v)) { throw new Error('bad'); }\n",
+        "const words = text.split(/\\s+/).filter((w) => w !== \"\");\n",
+        "function f(x) { return /\"/.test(x); }\n",
+        "const pick = (x) => x ? /'/ : /\"/;\n",
+        # Division is still division.
+        "const half = total / 2;\nconst ratio = (a + b) / (c - d) / 2;\nconst s = 'a/b';\n",
+        "const avg = items.length ? sum / items.length : 0; // 'quoted' comment\n",
+        # Template literals: text and nested `${...}` code.
+        "const msg = `it's ${count} item${count === 1 ? '' : 's'}`;\n",
+        "const row = `<td>${fmt({ amount: x.amount, unit: `EGP` })}</td>`;\n",
+        "/* it's a block comment with a ( bracket */\nconst v = [1, 2];\n",
+    ])
+    def test_valid_js_is_written(self, tmp_path, code):
+        assert Workspace(tmp_path).write("frontend/js/format.js", code) == code
+
+    @pytest.mark.parametrize("code,reason", [
+        ("export function f() {\n  return 'unterminated;\n", "unterminated string literal"),
+        ("const html = `<li>${item.name}</li>\n", "unterminated template literal"),
+        ("const html = `<li>${item.name\n", "unterminated template literal"),
+        ("export function f() {\n  if (x) {\n    return 1;\n", "unclosed '{'"),
+        ("const a = (1, 2];\n", "unbalanced ']'"),
+        ("/* never closed\nconst x = 1;\n", "unterminated block comment"),
+    ])
+    def test_truncated_js_is_refused_with_its_reason(self, tmp_path, code, reason):
+        refused: list[dict] = []
+        written = Workspace(tmp_path).write(
+            "frontend/js/format.js", code, on_corrupt=lambda path, conflict: refused.append(conflict))
+        assert written is None
+        assert reason in refused[0]["reason"]
+
+
 class TestEscapeHeuristicsOnValidPython:
     def test_fstring_placeholder_before_import_is_not_corruption(self, tmp_path):
         code = 'import os\nos.environ["DB"] = f"sqlite:///{path}"\n\nimport pytest\n'
