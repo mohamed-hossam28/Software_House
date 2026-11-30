@@ -214,6 +214,79 @@ def test_a_route_case_is_proven_only_when_a_covering_scenario_passed():
     assert [(c["covered"], c["proven"]) for c in routes["GET /todos"]["cases"]] == [(False, False)]
 
 
+def _create_todos_state(project_id: str) -> ProjectState:
+    ps = ProjectState(project_id=project_id)
+    ps.requirements.functional_requirements = ["Create todos"]
+    ps.architecture.api_contracts = [APIContract(method="POST", path="/todos", success_status=201)]
+    ps.acceptance_scenarios = [AcceptanceScenario(name="create", requirement="FR-001", steps=[
+        {"call": "POST /todos", "body": {"title": "milk"}, "expect": {"status": 201}}])]
+    return ps
+
+
+def _todos_app(paths: dict):
+    import httpx
+
+    def handler(request):
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        if request.url.path == "/openapi.json":
+            return httpx.Response(200, json={"paths": paths})
+        return httpx.Response(201, json={"id": 1})
+
+    return _UpApp(handler)
+
+
+def test_api_scenarios_still_run_when_only_the_page_failed_to_load(workspace):
+    # A broken page (here a module import that 404s) says nothing about the API:
+    # the scenarios still run, so the report shows whether the backend works.
+    from core.runtime.browser import ProbeResult
+    from tests.fixtures.fake_browser_probe import FakeBrowserProbe
+
+    broken_page = FakeBrowserProbe(ProbeResult(bad_responses=["404 GET http://app/js/api"]))
+    result = verify_runtime(_create_todos_state("page-broken"), workspace, _todos_app({"/todos": {"post": {}}}),
+                            mode="docker", startup_timeout=1, browser_probe=broken_page)
+
+    assert [c.check for c in result.smoke_checks if c.status.value == "failed"] == ["browser"]
+    assert [(r.scenario, r.status.value) for r in result.scenario_results] == [("create", "passed")]
+    assert result.verdict == RuntimeVerdict.FAILED
+    assert result.coverage["requirements"][0]["proven"] is True
+
+
+def test_scenarios_do_not_run_when_a_contract_route_is_missing(workspace):
+    from tests.fixtures.fake_browser_probe import FakeBrowserProbe
+
+    result = verify_runtime(_create_todos_state("route-missing"), workspace, _todos_app({}),
+                            mode="docker", startup_timeout=1, browser_probe=FakeBrowserProbe())
+
+    assert [c.check for c in result.smoke_checks if c.status.value == "failed"] == ["contract_routes"]
+    assert result.scenario_results == []
+    assert result.coverage["unproven_requirements"] == ["FR-001"]
+
+
+def test_a_requirement_is_proven_only_when_one_of_its_scenarios_passed():
+    # `covered` says a scenario exists; `proven` says one passed. A run whose
+    # scenarios never ran has covered requirements and no proven ones.
+    from core.runtime.coverage import scenario_coverage
+    from core.state import ScenarioResult, ScenarioStatus
+
+    ps = ProjectState(project_id="proven-reqs")
+    ps.requirements.functional_requirements = ["Create todos", "List todos", "Delete todos", "Edit todos"]
+    ps.architecture.api_contracts = [APIContract(method="POST", path="/todos", success_status=201)]
+    step = {"call": "POST /todos", "body": {"title": "milk"}, "expect": {"status": 201}}
+    scenarios = [AcceptanceScenario(name=n, requirement=r, steps=[step])
+                 for n, r in (("passes", "FR-001"), ("fails", "FR-002"), ("never ran", "FR-003"))]
+    results = [ScenarioResult(scenario="passes", requirement="FR-001", status=ScenarioStatus.PASSED),
+               ScenarioResult(scenario="fails", requirement="FR-002", status=ScenarioStatus.FAILED)]
+
+    coverage = scenario_coverage(ps, scenarios, results)
+
+    assert {r["requirement"]: (r["status"], r["proven"]) for r in coverage["requirements"]} == {
+        "FR-001": ("covered", True), "FR-002": ("covered", False),
+        "FR-003": ("covered", False), "FR-004": ("not_covered", False),
+    }
+    assert coverage["unproven_requirements"] == ["FR-002", "FR-003"]
+
+
 def test_a_coverage_error_is_recorded_in_the_report_instead_of_an_empty_coverage(workspace, monkeypatch):
     import httpx
 

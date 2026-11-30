@@ -11,7 +11,10 @@ when its frontend coverage finding is still open after Integration (a
 dismissed one is not) and the current frontend files still show it.
 GET /health is left out of route coverage: the health Smoke check covers it.
 A route case is `covered` when a scenario step expects it, and `proven` when
-one of those scenarios also passed.
+one of those scenarios also passed. Likewise a requirement is `proven` when one
+of its scenarios passed: `covered` only says a scenario exists for it, so a run
+whose scenarios never ran (a failed Smoke check) has covered requirements and no
+proven ones. `unproven_requirements` lists those with scenarios and none passed.
 """
 from __future__ import annotations
 
@@ -52,6 +55,7 @@ def scenario_coverage(
         entry = {
             "requirement": rid, "text": text, "status": state,
             "scenarios": [{"name": n, "result": status_of.get(n, "not_run")} for n in names],
+            "proven": any(status_of.get(n) == "passed" for n in names),
         }
         if missing:
             entry["frontend_missing"] = missing
@@ -87,6 +91,7 @@ def scenario_coverage(
         "routes": routes,
         "uncovered_requirements": [r["requirement"] for r in requirements if r["status"] == "not_covered"],
         "api_only_requirements": [r["requirement"] for r in requirements if r["status"] == "api_only"],
+        "unproven_requirements": [r["requirement"] for r in requirements if r["scenarios"] and not r["proven"]],
         "uncovered_routes": [
             f"{r['route']} -> {c['status']}" for r in routes for c in r["cases"] if not c["covered"]
         ],

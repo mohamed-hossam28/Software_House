@@ -2,8 +2,10 @@
 Runtime verification: start the generated app through an app runner, run the
 Smoke checks against it, and record a verdict. The runner is always stopped.
 
-Once the app is up and no Smoke check failed, the Acceptance scenarios run in
-order (core/runtime/scenario_runner.py); each failed one carries a failure record.
+Once the app is up and no backend Smoke check failed (health, contract routes),
+the Acceptance scenarios run in order (core/runtime/scenario_runner.py); a
+failed frontend check (browser, assets) does not stop them, since they call
+the API, not the page. Each failed scenario carries a failure record.
 
 Each failure then goes to Failure triage, and the `code` ones to repair by the
 owner of the file the routing rules pick (core/runtime/repair.py); the repaired
@@ -36,8 +38,8 @@ from core.acceptance import (
 from core.runtime.browser import BrowserProbe, default_browser_probe
 from core.runtime.coverage import scenario_coverage
 from core.runtime.repair import (
-    MAX_RUNTIME_REPAIR_ROUNDS, MAX_TRIAGED_FAILURES, Repairer, RepairResult, RuntimeFailure, Triage,
-    collect_failures, repair_targets,
+    FRONTEND_CHECKS, MAX_RUNTIME_REPAIR_ROUNDS, MAX_TRIAGED_FAILURES, Repairer, RepairResult, RuntimeFailure,
+    Triage, collect_failures, repair_targets,
 )
 from core.runtime.runner import AppRunner, RunnerUnavailable, RunSpec, StartFailed
 from core.runtime.scenario_runner import FAILURE_LOG_LINES, run_scenarios
@@ -181,8 +183,11 @@ def _verify_pass(
             browser.log = _logs(runner)
         run.checks.append(browser)
 
-    # The Acceptance scenarios run only once the Smoke checks ran with none failed.
-    if not any(check.status == SmokeCheckStatus.FAILED for check in run.checks):
+    # The Acceptance scenarios call the API, so they run once the app is up and
+    # serves its contract routes: a failed frontend check (browser, assets)
+    # says nothing about the API and does not stop them.
+    if not any(check.status == SmokeCheckStatus.FAILED and check.check not in FRONTEND_CHECKS
+               for check in run.checks):
         run.scenarios.extend(run_scenarios(
             state.acceptance_scenarios, runner.client(),
             logs=lambda: runner.logs(FAILURE_LOG_LINES),
