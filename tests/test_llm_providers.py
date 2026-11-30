@@ -1,3 +1,5 @@
+import json
+import subprocess
 import sys, os
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
@@ -20,12 +22,56 @@ class TestFactoryRegistry:
         assert set(LLMFactory.available()) == {
             "anthropic", "gemini",
             "open_router", "orca_router", "token_router", "nara", "apinex",
-            "agent_router", "claude_code", "opencode",
+            "agent_router", "claude_code", "codex", "opencode",
         }
 
     def test_unknown_name_raises(self):
         with pytest.raises(ValueError, match="Unknown LLM provider"):
             LLMFactory.get("does_not_exist")
+
+
+class TestCodexProvider:
+    @pytest.mark.parametrize("model", ["", "gpt-5.4"])
+    def test_completion_uses_a_saved_session(self, monkeypatch, model):
+        monkeypatch.setenv("CODEX_BIN", "codex-test")
+        events = [
+            {"type": "thread.started", "thread_id": "example"},
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "Working"}},
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "Done"}},
+            {"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 4}},
+        ]
+
+        def run(cmd, **kwargs):
+            assert cmd[:2] == ["codex-test", "exec"]
+            assert "--ephemeral" not in cmd
+            assert cmd[cmd.index("--sandbox") + 1] == "read-only"
+            assert kwargs["stdin"] == "System instructions\n\nUser request:\nBuild a page"
+            assert os.path.isdir(kwargs["cwd"])
+            assert cmd[-3:] == ["--model", model or "gpt-6-luna", "-"]
+            return subprocess.CompletedProcess(cmd, 0, "\n".join(map(json.dumps, events)), "")
+
+        monkeypatch.setattr("providers.llm.codex.run_cli", run)
+        chunks = []
+        response = LLMFactory.get("codex").complete(
+            "System instructions", "Build a page", model=model,
+            stream=True, chunk_callback=chunks.append,
+        )
+        assert response.text == "Done"
+        assert response.provider == "codex"
+        assert response.total_tokens == 14
+        assert chunks == ["Done"]
+
+    def test_failed_turn_raises_provider_error(self, monkeypatch):
+        from providers.llm.codex import CodexError
+
+        monkeypatch.setenv("CODEX_BIN", "codex-test")
+        failure = json.dumps({"type": "turn.failed", "error": {"message": "Sign-in required"}})
+        monkeypatch.setattr(
+            "providers.llm.codex.run_cli",
+            lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, 1, failure, ""),
+        )
+        with pytest.raises(CodexError, match="Sign-in required"):
+            LLMFactory.get("codex").complete("system", "request")
 
 
 class TestProviderConstruction:

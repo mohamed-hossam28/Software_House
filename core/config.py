@@ -23,6 +23,7 @@ PROVIDER_DEFAULT_MODELS: dict[str, str] = {
     "gemini": "gemini-2.0-flash",
     "anthropic": "claude-sonnet-4-6",
     "claude_code": "sonnet",
+    "codex": "gpt-6-luna",
     "opencode": "opencode/deepseek-v4.1-flash-free",
     "open_router": "openai/gpt-oss-120b:free",
     "openrouter": "openai/gpt-oss-120b:free",
