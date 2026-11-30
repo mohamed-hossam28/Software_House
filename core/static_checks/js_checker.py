@@ -1,9 +1,20 @@
 """
-JavaScript static checks: syntax parsing and frontend-to-contract URL matching.
+JavaScript static checks: syntax parsing, relative imports, and
+frontend-to-contract URL matching.
 
 Syntax — every generated .js/.mjs file is parsed with the pure-Python esprima
 parser (no JSX). A parse failure is an error finding; script vs module mode is
 picked by a lightweight import/export heuristic with cross-try fallback.
+esprima stops at ES2017, so before a file is reported a last attempt rewrites
+the ES2020+ operators browsers run (`??`, `?.`, `??=`, `||=`, `&&=`) into ones
+it parses, at the same length so line numbers hold (`import.meta` likewise).
+
+Imports — the frontend runs as plain ES modules with no build step, so the
+browser fetches each relative import specifier (`./x`, `../x`, `/x`) as a URL
+exactly as written. Every relative `import`/`export ... from` must name a
+written file: an extensionless `./api` is an error naming `./api.js`; a
+specifier naming no written file is an error, unless the Code Manifest plans
+that file (the missing-file check reports an unwritten planned file).
 
 URL matching — fetch(...) and axios(...) calls, and calls through a request
 helper that wraps fetch (`this.request('/todos/count')`, see "Request
@@ -31,15 +42,18 @@ anything to match against — API contracts or implemented backend routes
 (see core.static_checks.route_checker); when both are empty it is skipped,
 because flagging every frontend call would be noise.
 
-The manifest parameter is part of the uniform checker signature and is unused
-by the JavaScript checks.
+The manifest is read only by the import check, for the planned files.
 """
+import posixpath
 import re
 from typing import Any, NamedTuple
 
 import esprima
 
+from core.js_scan import scan_js
 from core.state import FindingSeverity, StaticFinding
+from core.static_checks.html_checker import resolve_local_link
+from core.workspace import FRONTEND_ROOT, workspace_path
 from core.static_checks.http_paths import (
     HTTPIndex,
     PATH_SLOT,
@@ -62,8 +76,7 @@ def check_javascript(
 ) -> list[StaticFinding]:
     """Run all JavaScript checks over *files* and return the findings.
 
-    manifest is part of the uniform checker signature; it is unused by the
-    JavaScript checks.
+    manifest's planned files are the ones an import may name before they are written.
     """
     findings: list[StaticFinding] = []
     js_files = {
@@ -89,6 +102,10 @@ def check_javascript(
             ))
             continue
         trees[filepath] = tree
+    written = {posixpath.normpath(workspace_path(p)) for p in files}
+    planned = {posixpath.normpath(workspace_path(p)) for p in (getattr(manifest, "files", None) or {})}
+    for filepath, tree in trees.items():
+        findings.extend(_check_imports(filepath, tree, written, planned))
     if targets:
         helpers = _find_request_helpers(trees.values())
         for filepath, tree in trees.items():
@@ -143,12 +160,98 @@ _IMPORT_META_RE = re.compile(r"\bimport\s*\.\s*meta\b")
 
 
 def _sanitized_parser(parser):
-    """Wrap *parser* to rewrite `import.meta` into a plain identifier first."""
+    """Wrap *parser* to rewrite what esprima cannot parse first: the ES2020+
+    operators (see _downlevel) and `import.meta` (into a plain identifier)."""
 
     def parse(code: str, options: dict[str, Any] | None = None):
-        return parser(_IMPORT_META_RE.sub("__import_meta__", code), options)
+        return parser(_IMPORT_META_RE.sub("__import_meta__", _downlevel(code)), options)
 
     return parse
+
+
+def _downlevel(code: str) -> str:
+    """*code* with each ES2020+ operator outside strings, comments and regexes
+    rewritten to an ES2017 one of the same length and the same AST shape:
+
+        a ?? b   ->  a || b       (a LogicalExpression either way)
+        a?.b     ->  a .b         a?.[k] -> a  [k]      a?.(x) -> a  (x)
+        a ??= b  ->  a   = b      (likewise `||=` and `&&=`)
+
+    `?.` followed by a digit is a conditional (`ok?.5:1`), not optional chaining.
+    """
+    is_code = scan_js(code).code
+    out = list(code)
+    n = len(code)
+    i = 0
+    while i < n - 1:
+        if not (is_code[i] and is_code[i + 1]):
+            i += 1
+            continue
+        pair, after = code[i:i + 2], code[i + 2:i + 3]
+        if pair in ("??", "||", "&&") and after == "=":
+            out[i] = out[i + 1] = " "
+            i += 3
+        elif pair == "??":
+            out[i] = out[i + 1] = "|"
+            i += 2
+        elif pair == "?." and not after.isdigit():
+            out[i] = " "
+            if after and after in "[(":
+                out[i + 1] = " "
+            i += 2
+        else:
+            i += 1
+    return "".join(out)
+
+
+# ── Relative imports ─────────────────────────────────────────────────────────
+
+_IMPORT_NODES = frozenset({"ImportDeclaration", "ExportNamedDeclaration", "ExportAllDeclaration"})
+_MODULE_EXTENSIONS = (".js", ".mjs")
+
+
+def _check_imports(filepath: str, tree: Any, written: set[str], planned: set[str]) -> list[StaticFinding]:
+    """An error for each relative import or re-export of *filepath* naming no file
+    the browser can load (see the module docstring)."""
+    path = posixpath.normpath(workspace_path(filepath))
+    findings: list[StaticFinding] = []
+    for node in getattr(tree, "body", None) or []:
+        if getattr(node, "type", None) not in _IMPORT_NODES:
+            continue
+        specifier = getattr(getattr(node, "source", None), "value", None)
+        if not isinstance(specifier, str) or not _is_relative(specifier):
+            continue
+        target = resolve_local_link(path, specifier)
+        if target in written:
+            continue
+        ext = next((e for e in _MODULE_EXTENSIONS if target + e in written or target + e in planned), None)
+        if ext is not None:
+            message = (
+                f"import '{specifier}' has no file extension: the browser requests it as "
+                f"'{_served_url(target)}' and gets a 404. Import '{specifier}{ext}' instead."
+            )
+        elif target in planned:
+            continue          # planned but not written: the missing-file check reports it
+        else:
+            message = (
+                f"import '{specifier}' resolves to '{target}', which is not a written or "
+                f"planned file: the browser gets a 404 for '{_served_url(target)}'."
+            )
+        findings.append(StaticFinding(
+            file=filepath, check="js_imports", severity=FindingSeverity.ERROR,
+            line=_node_line(node), message=message,
+        ))
+    return findings
+
+
+def _is_relative(specifier: str) -> bool:
+    return specifier.startswith(("./", "../", "/")) and not specifier.startswith("//")
+
+
+def _served_url(target: str) -> str:
+    """The URL the backend serves *target* at: its path under the frontend root."""
+    root = FRONTEND_ROOT.rstrip("/")
+    return target[len(root):] if target.startswith(root + "/") else target
 
 
 def _walk(node: Any):

@@ -62,12 +62,14 @@ def local_links(html: str) -> list[str]:
     return [link for _, link in collector.links if _is_local(link)]
 
 
-def _resolve(html_path: str, link: str) -> str:
+def resolve_local_link(from_path: str, link: str) -> str:
+    """The workspace path a local *link* in the file at *from_path* names: a
+    root-absolute link against the served root, any other against the file's directory."""
     target = link.split("#", 1)[0].split("?", 1)[0]
     if target.startswith("/"):
         joined = FRONTEND_ROOT + target.lstrip("/")
     else:
-        joined = posixpath.join(posixpath.dirname(html_path), target)
+        joined = posixpath.join(posixpath.dirname(from_path), target)
     return posixpath.normpath(joined)
 
 
@@ -92,7 +94,7 @@ def check_html_asset_links(
         for line, link in collector.links:
             if not _is_local(link):
                 continue
-            target = _resolve(html_path, link)
+            target = resolve_local_link(html_path, link)
             served = (target + "/").startswith(FRONTEND_ROOT)
             if served and (target in written or target.rstrip("/") + "/index.html" in written):
                 continue

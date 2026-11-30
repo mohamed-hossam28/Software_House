@@ -38,7 +38,8 @@ class TestJsSyntax:
         assert f.message
 
     def test_valid_module_file_is_clean(self):
-        files = {"output/frontend/app.js": 'import x from "./y.js";\nexport const v = 1;\n'}
+        files = {"output/frontend/app.js": 'import x from "./y.js";\nexport const v = 1;\n',
+                 "output/frontend/y.js": "export default 1;\n"}
         assert check_javascript(files, None, make_architecture([])) == []
 
     def test_valid_script_file_is_clean(self):
@@ -47,6 +48,96 @@ class TestJsSyntax:
 
     def test_non_js_files_skipped(self):
         files = {"output/frontend/app.css": ".a { color: red }"}
+        assert check_javascript(files, None, make_architecture([])) == []
+
+
+class TestModernSyntax:
+    """esprima stops at ES2017; ES2020+ operators browsers run must not read as syntax errors."""
+
+    def test_nullish_coalescing_optional_chaining_and_logical_assignment_are_clean(self):
+        files = {"output/frontend/app.js": (
+            "export const pick = (x) => x?.a?.[0] ?? x?.f?.() ?? 0;\n"
+            "let y = null;\ny ??= 1;\ny ||= 2;\ny &&= 3;\n"
+            "const label = `${y?.name ?? 'none'}`;\n"
+        )}
+        assert check_javascript(files, None, make_architecture([])) == []
+
+    def test_operators_inside_strings_regexes_and_comments_are_left_alone(self):
+        files = {"output/frontend/app.js": (
+            "const q = 'a ?? b';\nconst r = /x?.y/;\n// c?.d\nconst ok = true ? .5 : 1;\n"
+        )}
+        assert check_javascript(files, None, make_architecture([])) == []
+
+    def test_urls_are_still_matched_in_a_file_using_them(self):
+        files = {"output/frontend/app.js": (
+            "const base = window.API_BASE ?? '';\n"
+            "fetch('/api/v1/ghosts').then((r) => r?.json());\n"
+        )}
+        findings = check_javascript(files, None, make_architecture([("GET", "/api/v1/todos")]))
+        assert [(f.check, f.line) for f in findings] == [("js_urls", 2)]
+
+    def test_a_real_syntax_error_is_still_reported(self):
+        files = {"output/frontend/app.js": "const a = b ?? ;\n"}
+        [finding] = check_javascript(files, None, make_architecture([]))
+        assert (finding.check, finding.line) == ("js_syntax", 1)
+
+
+def manifest_of(*paths: str):
+    from core.state import CodeManifest, FileManifest
+    return CodeManifest(files={p: FileManifest(task_id="t", filepath=p, agent="frontend", purpose="")
+                               for p in paths})
+
+
+class TestJsImports:
+    """The browser fetches a relative import specifier as a URL exactly as written."""
+
+    API = "export const get = () => 1;\n"
+
+    def test_an_extensionless_import_is_an_error_naming_the_specifier_to_use(self):
+        files = {"output/frontend/js/app.js": "import { get } from './api';\nget();\n",
+                 "output/frontend/js/api.js": self.API}
+        [f] = check_javascript(files, None, make_architecture([]))
+        assert (f.check, f.file, f.line, f.severity) == (
+            "js_imports", "output/frontend/js/app.js", 1, FindingSeverity.ERROR)
+        assert "'/js/api'" in f.message and "'./api.js'" in f.message
+
+    @pytest.mark.parametrize("app_path,specifier", [
+        ("output/frontend/js/app.js", "./api.js"),
+        ("output/frontend/js/views/list.js", "../api.js"),
+        ("output/frontend/js/app.js", "/js/api.js"),
+    ])
+    def test_an_import_naming_a_written_file_is_clean(self, app_path, specifier):
+        files = {app_path: f"import {{ get }} from '{specifier}';\nget();\n",
+                 "output/frontend/js/api.js": self.API}
+        assert check_javascript(files, None, make_architecture([])) == []
+
+    def test_an_import_of_a_file_nobody_wrote_or_planned_is_an_error(self):
+        files = {"output/frontend/js/app.js": "import { get } from './ghost.js';\nget();\n"}
+        [f] = check_javascript(files, manifest_of("output/frontend/js/app.js"), make_architecture([]))
+        assert f.check == "js_imports" and "output/frontend/js/ghost.js" in f.message
+
+    def test_a_planned_file_not_yet_written_is_left_to_the_missing_file_check(self):
+        files = {"output/frontend/js/app.js": "import { fmt } from './format.js';\nfmt();\n"}
+        manifest = manifest_of("output/frontend/js/app.js", "output/frontend/js/format.js")
+        assert check_javascript(files, manifest, make_architecture([])) == []
+
+    def test_an_extensionless_import_of_a_planned_file_is_still_an_error(self):
+        files = {"output/frontend/js/app.js": "import { fmt } from './format';\nfmt();\n"}
+        manifest = manifest_of("output/frontend/js/app.js", "output/frontend/js/format.js")
+        [f] = check_javascript(files, manifest, make_architecture([]))
+        assert f.check == "js_imports" and "'./format.js'" in f.message
+
+    def test_re_exports_and_side_effect_imports_are_checked(self):
+        files = {"output/frontend/js/index.js": (
+            "import './polyfill';\nexport { get } from './api';\nexport * from './api.js';\n"),
+            "output/frontend/js/api.js": self.API,
+            "output/frontend/js/polyfill.js": "window.x = 1;\n"}
+        findings = check_javascript(files, None, make_architecture([]))
+        assert [(f.check, f.line) for f in findings] == [("js_imports", 1), ("js_imports", 2)]
+
+    def test_bare_and_full_url_specifiers_are_not_checked(self):
+        files = {"output/frontend/js/app.js": (
+            "import x from 'lodash';\nimport y from 'https://cdn.example.com/y.js';\nx(y);\n")}
         assert check_javascript(files, None, make_architecture([])) == []
 
 
