@@ -303,7 +303,7 @@ def make_runtime_node(
     from backend.core.runtime import verify_runtime
 
     def default_app_runner() -> "AppRunner":  # looked up per call, so tests can swap the factory
-        return core.runtime.default_app_runner()
+        return backend.core.runtime.default_app_runner()
 
     mode = mode or settings.runtime_verification
     startup_timeout = settings.runtime_startup_timeout if startup_timeout is None else startup_timeout

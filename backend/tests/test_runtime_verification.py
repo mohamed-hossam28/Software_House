@@ -9,6 +9,9 @@ import json
 import pytest
 
 from backend.core.config import settings
+import backend.core as core
+import backend.graph as graph
+import backend.graph.nodes
 from backend.core.state import ProjectState, ProjectStatus, RuntimeVerdict, StaticVerdict
 from backend.graph.graph import build_graph
 from backend.tests.fixtures.fake_app_runner import FakeAppRunner

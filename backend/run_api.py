@@ -100,6 +100,28 @@ class RunManager:
         self.preview_url = None
         self.preview_errors = {}
         self.preview_starting = None
+        self.closing = False
+        self.workers = set()
+
+    def _start_worker(self, run_id, answers):
+        def work():
+            try:
+                self._run(run_id, answers)
+            finally:
+                with self.lock:
+                    self.workers.discard(threading.current_thread())
+                    if self.closing and not self.workers:
+                        self._close_databases()
+        worker = threading.Thread(target=work, daemon=True)
+        self.workers.add(worker)
+        worker.start()
+
+    def _close_databases(self):
+        if not self.db:
+            return
+        self.checkpoint_db.close()
+        self.db.close()
+        self.db = None
 
     def _output_path(self, run_id):
         return (self.root / "workspaces" / run_id / "output").resolve()
@@ -153,9 +175,11 @@ class RunManager:
             return {"preview": None}
 
     def close(self):
-        self.stop_preview()
-        self.checkpoint_db.close()
-        self.db.close()
+        with self.lock:
+            self.closing = True
+            self.stop_preview()
+            if not self.workers:
+                self._close_databases()
 
     def _row(self, run_id):
         return self.db.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
@@ -178,6 +202,8 @@ class RunManager:
         if not prompt:
             raise HTTPException(422, "Prompt cannot be empty")
         with self.lock:
+            if self.closing:
+                raise HTTPException(503, "Server is shutting down")
             active = self.db.execute("SELECT run_id FROM runs WHERE status IN ('queued','running','waiting_for_clarification','cancelling') ORDER BY created_at LIMIT 1").fetchone()
             if active:
                 return {"run_id": active["run_id"]}
@@ -191,7 +217,7 @@ class RunManager:
                     return {"run_id": active["run_id"]}
                 raise
             self.db.commit()
-            threading.Thread(target=self._run, args=(run_id, None), daemon=True).start()
+            self._start_worker(run_id, None)
             return {"run_id": run_id}
 
     def _run(self, run_id, answers):
@@ -232,7 +258,7 @@ class RunManager:
                     if state.runtime.verdict.value in ("passed", "repaired"):
                         self.preview_starting = run_id
                     self._update(run_id, status=status)
-            if not snapshot.interrupts and state.runtime.verdict.value in ("passed", "repaired"):
+            if not snapshot.interrupts and state.runtime.verdict.value in ("passed", "repaired") and not self.closing:
                 self.start_preview(run_id)
         except Exception:
             with self.lock:
@@ -296,7 +322,7 @@ class RunManager:
             self.db.commit()
             if updated.rowcount != 1:
                 raise HTTPException(409, "Clarification is no longer active")
-            threading.Thread(target=self._run, args=(run_id, [a.answer.strip() for a in submission.answers]), daemon=True).start()
+            self._start_worker(run_id, [a.answer.strip() for a in submission.answers])
             return self.detail(run_id)
 
     def cancel(self, run_id):

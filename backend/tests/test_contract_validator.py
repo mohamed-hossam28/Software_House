@@ -13,6 +13,8 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 from backend.core.acceptance import AcceptanceScenario, validate_scenario
 from backend.core.state import APIContract, APIErrorCase
+import backend.agents as agents
+import backend.agents.test
 
 CONTRACTS = [
     APIContract(method="GET", path="/todos", response_body={"items": "list"}),

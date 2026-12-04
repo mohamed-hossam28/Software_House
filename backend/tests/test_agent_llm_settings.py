@@ -13,6 +13,11 @@ import pytest
 from backend.core.config import AGENTS, Settings, default_model_for
 from backend.providers.llm.base import BaseLLMProvider, LLMResponse
 from backend.providers.llm.llmFactory import LLMFactory
+import backend.agents as agents
+import backend.core as core
+import backend.graph as graph
+import backend.agents.base
+import backend.graph.nodes
 
 AGENT_NAMES = (
     "requirements", "architecture", "planner", "database", "backend",
@@ -152,11 +157,11 @@ def test_startup_validation_names_the_bad_setting_in_one_line(env, variables, se
 
 def test_an_unknown_default_provider_does_not_break_importing_the_agents(tmp_path):
     import subprocess
-    root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
     environment = {**os.environ, "DEFAULT_PROVIDER": "open_rotuer", "PYTHONPATH": root}
 
     result = subprocess.run(
-        [sys.executable, "-c", "import backend.agents.base, agents.Requirements, agents.planner"],
+        [sys.executable, "-c", "import backend.agents.base, backend.agents.Requirements, backend.agents.planner"],
         cwd=tmp_path, env=environment, capture_output=True, text=True,
     )
 
