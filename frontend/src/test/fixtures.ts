@@ -21,7 +21,7 @@ export const runningRun: BuildRun = {
   written_files: [{ path: "backend/main.py", written: true }],
   clarification: null,
   verification: { status: "pending" },
-  preview: { status: "unavailable" },
+  preview: null,
   output_path: "C:\\runs\\run-123",
 };
 
@@ -40,12 +40,12 @@ export const completedRun: BuildRun = {
   status: "completed",
   stages: runningRun.stages.map((stage) => ({ ...stage, status: "completed" })),
   verification: { status: "passed" },
-  preview: { status: "ready", url: "http://127.0.0.1:8421" },
+  preview: { status: "running", run_id: "run-456", url: "http://127.0.0.1:8421", error: null },
 };
 
 export const previewFailedRun: BuildRun = {
   ...completedRun,
-  preview: { status: "failed", detail: "App did not become ready." },
+  preview: { status: "failed", run_id: "run-456", url: null, error: "App did not become ready." },
 };
 
 export const interruptedRun: BuildRun = {
@@ -64,9 +64,9 @@ export const failedRun: BuildRun = {
 };
 export const previewStartingRun: BuildRun = {
   ...completedRun,
-  preview: { status: "starting" },
+  preview: { status: "starting", run_id: "run-456", url: null, error: null },
 };
 export const previewStoppedRun: BuildRun = {
   ...completedRun,
-  preview: { status: "stopped" },
+  preview: null,
 };

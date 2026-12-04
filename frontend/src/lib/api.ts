@@ -36,9 +36,10 @@ export interface Verification {
 }
 
 export interface Preview {
-  status: "unavailable" | "starting" | "ready" | "failed" | "stopped";
-  url?: string;
-  detail?: string;
+  status: "starting" | "running" | "failed";
+  run_id: string;
+  url: string | null;
+  error: string | null;
 }
 
 export interface BuildRun {
@@ -102,6 +103,12 @@ export const api = {
     }),
   cancelRun: (runId: string): Promise<BuildRun> =>
     request(`/api/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" }),
+  startPreview: (runId: string): Promise<BuildRun> =>
+    request(`/api/runs/${encodeURIComponent(runId)}/preview`, { method: "POST" }),
+  stopPreview: (): Promise<{ preview: null }> =>
+    request("/api/preview/stop", { method: "POST" }),
+  openOutput: (runId: string): Promise<{ output_path: string }> =>
+    request(`/api/runs/${encodeURIComponent(runId)}/output/open`, { method: "POST" }),
 };
 
 export function runPath(runId: string): string {

@@ -64,6 +64,52 @@ export function RunPage({ pathname }: { pathname: string }) {
   const [retry, setRetry] = useState(0);
   const [actionError, setActionError] = useState("");
   const [cancelling, setCancelling] = useState(false);
+  const [previewPending, setPreviewPending] = useState(false);
+  const [previewError, setPreviewError] = useState("");
+  const [outputPending, setOutputPending] = useState(false);
+  const [outputError, setOutputError] = useState("");
+
+  async function startPreview() {
+    if (!runId) return;
+    setPreviewPending(true);
+    setPreviewError("");
+    try {
+      setRun(await api.startPreview(runId));
+    } catch (cause) {
+      setPreviewError(cause instanceof Error ? cause.message : "Could not start App preview.");
+      try { setRun(await api.getRun(runId)); } catch { /* Keep current run visible. */ }
+    } finally {
+      setPreviewPending(false);
+    }
+  }
+
+  async function stopPreview() {
+    if (!runId) return;
+    setPreviewPending(true);
+    setPreviewError("");
+    try {
+      await api.stopPreview();
+      setRun((current) => current ? { ...current, preview: null } : current);
+      try { setRun(await api.getRun(runId)); } catch { /* The stop response already cleared the preview. */ }
+    } catch (cause) {
+      setPreviewError(cause instanceof Error ? cause.message : "Could not stop App preview.");
+    } finally {
+      setPreviewPending(false);
+    }
+  }
+
+  async function openOutput() {
+    if (!runId) return;
+    setOutputPending(true);
+    setOutputError("");
+    try {
+      await api.openOutput(runId);
+    } catch (cause) {
+      setOutputError(cause instanceof Error ? cause.message : "Could not open output folder.");
+    } finally {
+      setOutputPending(false);
+    }
+  }
 
   async function cancel() {
     if (!runId) return;
@@ -99,7 +145,7 @@ export function RunPage({ pathname }: { pathname: string }) {
         setRun(latest);
         setError("");
         setLoading(false);
-        if (ACTIVE.has(latest.status)) timer = setTimeout(load, 1000);
+        if (ACTIVE.has(latest.status) || latest.preview?.status === "starting") timer = setTimeout(load, 1000);
       } catch (cause) {
         if (disposed) return;
         setError(cause instanceof Error ? cause.message : "Could not load this Build run.");
@@ -169,7 +215,8 @@ export function RunPage({ pathname }: { pathname: string }) {
             </section>
             <section className="panel files-panel" aria-labelledby="files-title">
               <div className="panel-heading"><span className="section-kicker">03 / OUTPUT</span><h2 id="files-title">Written files</h2></div>
-              {run.output_path && <p className="output-path">{run.output_path}</p>}
+              {run.output_path && <><p className="output-path">{run.output_path}</p><button className="secondary-button" type="button" onClick={openOutput} disabled={outputPending}>{outputPending ? "Opening folder…" : "Open output folder"}</button></>}
+              {outputError && <p className="error" role="alert">{outputError}</p>}
               {run.written_files.every((file) => !file.written) ? <p className="muted">Files will appear as Coding agents write them.</p> : (
                 <ul className="file-list">{run.written_files.filter((file) => file.written).map((file) => <li key={file.path}>{file.path}</li>)}</ul>
               )}
@@ -178,9 +225,14 @@ export function RunPage({ pathname }: { pathname: string }) {
               <div className="panel-heading"><span className="section-kicker">04 / RESULTS</span><h2 id="results-title">Results</h2></div>
               <div className="result-row"><span>Runtime verification</span><strong>{run.verification?.status ?? "Pending"}</strong></div>
               {run.verification?.detail && <p className="muted">{run.verification.detail}</p>}
-              <div className="result-row"><span>App preview</span><strong>{run.preview?.status ?? "Unavailable"}</strong></div>
-              {run.preview?.detail && <p className="muted">{run.preview.detail}</p>}
-              {run.preview?.status === "ready" && run.preview.url && <a className="text-link" href={run.preview.url} target="_blank" rel="noopener noreferrer">Open App preview ↗</a>}
+              <div className="result-row"><span>App preview</span><strong>{run.preview?.status ?? (run.verification?.status === "passed" ? "Not running" : "Unavailable")}</strong></div>
+              {run.preview?.error && <p className="error" role="alert">{run.preview.error}</p>}
+              {previewError && <p className="error" role="alert">{previewError}</p>}
+              {run.verification?.status === "passed" && <div className="preview-actions">
+                <button className="secondary-button" type="button" onClick={startPreview} disabled={previewPending || run.preview?.status === "starting"}>{previewPending || run.preview?.status === "starting" ? "Starting preview…" : run.preview?.status === "running" ? "Reopen App preview" : "Start App preview"}</button>
+                {run.preview?.status === "running" && <button className="secondary-button" type="button" onClick={stopPreview} disabled={previewPending}>Stop App preview</button>}
+              </div>}
+              {run.preview?.status === "running" && run.preview.url && <a className="text-link" href={run.preview.url} target="_blank" rel="noopener noreferrer">Open App preview ↗</a>}
             </section>
           </div>
         </>
