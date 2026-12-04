@@ -6,6 +6,14 @@ A multi-agent pipeline that turns a product request into a generated codebase: r
 
 ### Pipeline
 
+**Build run**:
+One attempt to turn a submitted prompt into a generated codebase. It includes any clarifications, the generated files, and the verification outcome.
+_Avoid_: project (when referring to a single attempt)
+
+**Clarification round**:
+One batch of questions from the Requirements agent and the user's answers. A Build run waits for those answers before continuing.
+_Avoid_: human step, approval round
+
 **Coding agent**:
 One of the three agents (database, backend, frontend) that run in parallel after the Planner, each writing only the files it owns through the coding loop. The Docs agent is not a Coding agent: it borrows the backend Coding agent's single-file path for one file.
 _Avoid_: worker, code generator
@@ -27,6 +35,10 @@ The agent that writes Acceptance scenarios from the requirements and the archite
 _Avoid_: tester, QA agent, test writer
 
 ### Runtime verification
+
+**App preview**:
+A running instance of the generated app that the user can open locally after Runtime verification passes. It starts without data created by verification.
+_Avoid_: test instance, deployment
 
 **Runtime verification**:
 The stage after Integration that starts the generated app in isolation and checks how it behaves: Smoke checks first, then Acceptance scenarios, with failures sent to Failure triage.
