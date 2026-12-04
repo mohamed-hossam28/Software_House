@@ -22,7 +22,7 @@ class TestFactoryRegistry:
         assert set(LLMFactory.available()) == {
             "anthropic", "gemini",
             "open_router", "orca_router", "token_router", "nara", "apinex",
-            "agent_router", "claude_code", "codex", "opencode",
+            "agent_router", "claude_code", "codex", "opencode", "antigravity",
         }
 
     def test_unknown_name_raises(self):
@@ -247,3 +247,263 @@ class TestOpenCodeProvider:
         monkeypatch.setattr(settings, "default_provider", "opencode", raising=False)
         monkeypatch.setattr(settings, "default_model", None, raising=False)
         assert settings.model_name == "opencode/deepseek-v4.1-flash-free"
+
+
+class TestAntigravitySettings:
+    @pytest.fixture(autouse=True)
+    def _clean_env(self, monkeypatch):
+        for key in (
+            "DEFAULT_PROVIDER", "DEFAULY_PROVIDER", "DEFAULT_MODEL",
+            "REQUIREMENTS_PROVIDER", "REQUIREMENTS_MODEL",
+            "BACKEND_PROVIDER", "BACKEND_MODEL",
+            "DOCS_PROVIDER", "DOCS_MODEL",
+        ):
+            monkeypatch.delenv(key, raising=False)
+
+    def test_default_hydrogen_model_and_precedence(self, monkeypatch):
+        from backend.core.config import Settings, default_model_for
+
+        assert default_model_for("antigravity") == "gemini-4-hydrogen-medium"
+
+        monkeypatch.setenv("DEFAULT_PROVIDER", "antigravity")
+        global_default = Settings(_env_file=None)
+        global_default.validate_llm_settings()
+        assert global_default.model_name == "gemini-4-hydrogen-medium"
+        assert global_default.api_key_for("antigravity") is None
+        assert (global_default.agent_llm("requirements").provider, global_default.agent_llm("requirements").model) == (
+            "antigravity", "gemini-4-hydrogen-medium",
+        )
+
+        monkeypatch.setenv("DEFAULT_MODEL", "gemini-4-neon-high")
+        global_override = Settings(_env_file=None)
+        assert global_override.model_name == "gemini-4-neon-high"
+        assert (global_override.agent_llm("requirements").provider, global_override.agent_llm("requirements").model) == (
+            "antigravity", "gemini-4-neon-high",
+        )
+
+        monkeypatch.setenv("DEFAULT_PROVIDER", "open_router")
+        monkeypatch.setenv("BACKEND_PROVIDER", "antigravity")
+        monkeypatch.setenv("DOCS_PROVIDER", "antigravity")
+        monkeypatch.setenv("DOCS_MODEL", "gemini-4-carbon-high")
+        per_agent = Settings(_env_file=None)
+        per_agent.validate_llm_settings()
+        assert (per_agent.agent_llm("backend").provider, per_agent.agent_llm("backend").model) == (
+            "antigravity", "gemini-4-hydrogen-medium",
+        )
+        assert (per_agent.agent_llm("docs").provider, per_agent.agent_llm("docs").model) == (
+            "antigravity", "gemini-4-carbon-high",
+        )
+
+    def test_agent_providers_and_agent_respect_antigravity_precedence(self, monkeypatch):
+        import backend.graph.graph as graph_module
+        from backend.agents.Requirements import RequirementsAgent
+        from backend.core.config import Settings
+
+        monkeypatch.setenv("DEFAULT_PROVIDER", "open_router")
+        monkeypatch.setenv("DEFAULT_MODEL", "openai/gpt-oss-120b:free")
+        monkeypatch.setenv("BACKEND_PROVIDER", "antigravity")
+        monkeypatch.setenv("REQUIREMENTS_PROVIDER", "antigravity")
+        monkeypatch.setenv("REQUIREMENTS_MODEL", "gemini-4-neon-high")
+        monkeypatch.setenv("ANTIGRAVITY_BIN", "agy-test")
+
+        custom_settings = Settings(_env_file=None)
+        monkeypatch.setattr(graph_module, "settings", custom_settings)
+        providers = graph_module.AgentProviders.from_settings()
+
+        assert providers.backend == "antigravity"
+        assert providers.model_for("backend") == "gemini-4-hydrogen-medium"
+        assert providers.requirements == "antigravity"
+        assert providers.model_for("requirements") == "gemini-4-neon-high"
+
+        seen = {}
+
+        def fake_run(cmd, **kwargs):
+            seen["cmd"] = cmd
+            return subprocess.CompletedProcess(
+                cmd, 0,
+                json.dumps({"status": "SUCCESS", "response": "ok", "usage": {"input_tokens": 2, "output_tokens": 1}}),
+                "",
+            )
+
+        monkeypatch.setattr("backend.providers.llm.cli_runner.subprocess.run", fake_run)
+        agent = RequirementsAgent(provider=providers.requirements, model=providers.model_for("requirements"))
+        resp = agent.llm_call("ping")
+        assert resp.text == "ok"
+        assert resp.model == "gemini-4-neon-high"
+        assert seen["cmd"][seen["cmd"].index("--model") + 1] == "gemini-4-neon-high"
+
+
+class TestAntigravityProvider:
+    def _fake_run(self, monkeypatch, stdout, returncode=0, stderr=""):
+        calls = {}
+
+        def run(cmd, **kwargs):
+            calls["cmd"], calls["kwargs"] = cmd, kwargs
+            calls["cwd_existed"] = os.path.isdir(kwargs["cwd"])
+            calls["cwd_empty"] = os.listdir(kwargs["cwd"]) == []
+            return subprocess.CompletedProcess(cmd, returncode, stdout, stderr)
+
+        monkeypatch.setattr("backend.providers.llm.cli_runner.subprocess.run", run)
+        monkeypatch.setenv("ANTIGRAVITY_BIN", "agy-test")
+        return calls
+
+    @pytest.mark.parametrize("model", ["", "gemini-4-neon-high"])
+    def test_completion_runs_isolated_and_maps_response_and_usage(self, monkeypatch, model):
+        monkeypatch.setenv("ANTIGRAVITY_TIMEOUT", "120")
+        calls = self._fake_run(monkeypatch, json.dumps({
+            "conversation_id": "conv-123",
+            "status": "SUCCESS",
+            "response": "Hello from Hydrogen",
+            "duration_seconds": 1.2,
+            "num_turns": 1,
+            "usage": {
+                "input_tokens": 100,
+                "output_tokens": 25,
+                "thinking_tokens": 10,
+                "cache_read_tokens": 40,
+                "total_tokens": 125,
+            },
+        }))
+
+        chunks = []
+        resp = LLMFactory.get("antigravity").complete(
+            "Be concise.", "Say hello", model=model,
+            stream=True, chunk_callback=chunks.append,
+        )
+
+        cmd = calls["cmd"]
+        assert cmd[:2] == ["agy-test", "-p"]
+        assert cmd[cmd.index("--output-format") + 1] == "json"
+        assert cmd[cmd.index("--input-format") + 1] == "text"
+        assert cmd[cmd.index("--model") + 1] == (model or "gemini-4-hydrogen-medium")
+        assert "--disable-slash-commands" in cmd
+        assert "--sandbox" in cmd
+        assert "--dangerously-skip-permissions" not in cmd
+
+        assert calls["cwd_existed"]
+        assert calls["cwd_empty"]
+        assert "antigravity_llm_" in calls["kwargs"]["cwd"]
+        assert calls["kwargs"]["timeout"] == 120.0
+        stdin = calls["kwargs"]["input"]
+        assert "Be concise." in stdin
+        assert "Answer with text only. Do not use any tools, files or commands." in stdin
+        assert stdin.endswith("Say hello")
+
+        assert resp.text == "Hello from Hydrogen"
+        assert (resp.input_tokens, resp.output_tokens, resp.total_tokens) == (100, 25, 125)
+        assert resp.model == (model or "gemini-4-hydrogen-medium")
+        assert resp.provider == "antigravity"
+        assert chunks == ["Hello from Hydrogen"]
+
+    def test_missing_usage_defaults_to_zero(self, monkeypatch):
+        self._fake_run(monkeypatch, json.dumps({
+            "status": "SUCCESS",
+            "response": "ok",
+        }))
+        resp = LLMFactory.get("antigravity").complete("", "ping")
+        assert resp.text == "ok"
+        assert (resp.input_tokens, resp.output_tokens, resp.total_tokens) == (0, 0, 0)
+
+    def test_missing_executable_on_path_raises(self, monkeypatch):
+        from backend.providers.llm.antigravity import AntigravityError
+        monkeypatch.delenv("ANTIGRAVITY_BIN", raising=False)
+        monkeypatch.setattr("backend.providers.llm.antigravity.shutil.which", lambda name: None)
+        with pytest.raises(AntigravityError, match="not found on PATH"):
+            LLMFactory.get("antigravity")
+
+    def test_missing_configured_executable_at_run_raises(self, monkeypatch):
+        from backend.providers.llm.antigravity import AntigravityError
+        monkeypatch.setenv("ANTIGRAVITY_BIN", "/nonexistent/agy")
+
+        def fail_start(cmd, **kwargs):
+            raise FileNotFoundError(2, "No such file or directory", cmd[0])
+
+        monkeypatch.setattr("backend.providers.llm.cli_runner.subprocess.run", fail_start)
+        with pytest.raises(AntigravityError, match="could not start"):
+            LLMFactory.get("antigravity").complete("s", "u")
+
+    def test_timeout_raises_provider_error(self, monkeypatch):
+        from backend.providers.llm.antigravity import AntigravityError
+        monkeypatch.setenv("ANTIGRAVITY_BIN", "agy-test")
+        monkeypatch.setenv("ANTIGRAVITY_TIMEOUT", "12")
+
+        def fail_timeout(cmd, **kwargs):
+            raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+        monkeypatch.setattr("backend.providers.llm.cli_runner.subprocess.run", fail_timeout)
+        with pytest.raises(AntigravityError, match="timed out after 12.0s"):
+            LLMFactory.get("antigravity").complete("s", "u")
+
+    def test_failed_authentication_raises(self, monkeypatch):
+        from backend.providers.llm.antigravity import AntigravityError
+        self._fake_run(monkeypatch, "", 1, "authentication required: run agy to sign in")
+        with pytest.raises(AntigravityError, match="authentication required"):
+            LLMFactory.get("antigravity").complete("s", "u")
+
+    def test_unsupported_model_raises_without_switching(self, monkeypatch):
+        from backend.providers.llm.antigravity import AntigravityError
+        call_count = 0
+
+        def run(cmd, **kwargs):
+            nonlocal call_count
+            call_count += 1
+            return subprocess.CompletedProcess(
+                cmd,
+                1,
+                json.dumps({
+                    "conversation_id": "",
+                    "status": "ERROR",
+                    "response": "",
+                    "error": 'invalid model selection (--model "does-not-exist"): unknown model',
+                }),
+                "",
+            )
+
+        monkeypatch.setattr("backend.providers.llm.cli_runner.subprocess.run", run)
+        monkeypatch.setenv("ANTIGRAVITY_BIN", "agy-test")
+        with pytest.raises(AntigravityError, match="invalid model selection"):
+            LLMFactory.get("antigravity").complete("s", "u", model="does-not-exist")
+        assert call_count == 1
+
+    @pytest.mark.parametrize("status", ["CANCELED", "INTERRUPTED", "INVALID", "WAITING", "RUNNING"])
+    def test_non_success_status_raises(self, monkeypatch, status):
+        from backend.providers.llm.antigravity import AntigravityError
+        self._fake_run(monkeypatch, json.dumps({
+            "status": status,
+            "response": "",
+            "error": f"ended in {status}",
+        }), 0)
+        with pytest.raises(AntigravityError, match=status):
+            LLMFactory.get("antigravity").complete("s", "u")
+
+    @pytest.mark.parametrize("stdout", [
+        "not json",
+        "[]",
+        json.dumps({"response": "missing status"}),
+        json.dumps({"status": "SUCCESS"}),
+        json.dumps({"status": "SUCCESS", "response": ""}),
+        json.dumps({"status": "SUCCESS", "response": 123}),
+        json.dumps({"status": "SUCCESS", "response": "ok", "usage": "bad"}),
+        json.dumps({"status": "SUCCESS", "response": "ok", "usage": {"input_tokens": "NaN"}}),
+    ])
+    def test_malformed_output_raises(self, monkeypatch, stdout):
+        from backend.providers.llm.antigravity import AntigravityError
+        self._fake_run(monkeypatch, stdout, 0)
+        with pytest.raises(AntigravityError, match="malformed"):
+            LLMFactory.get("antigravity").complete("s", "u")
+
+    def test_invalid_timeout_raises_provider_error(self, monkeypatch):
+        from backend.providers.llm.antigravity import AntigravityError
+        monkeypatch.setenv("ANTIGRAVITY_BIN", "agy-test")
+        monkeypatch.setenv("ANTIGRAVITY_TIMEOUT", "abc")
+        with pytest.raises(AntigravityError, match="ANTIGRAVITY_TIMEOUT"):
+            LLMFactory.get("antigravity")
+
+    def test_non_string_error_payload_formats_cleanly(self, monkeypatch):
+        from backend.providers.llm.antigravity import AntigravityError
+        self._fake_run(monkeypatch, json.dumps({
+            "status": "ERROR",
+            "error": {"code": "AUTH_FAILED", "msg": "token expired"},
+        }), 1)
+        with pytest.raises(AntigravityError, match="AUTH_FAILED"):
+            LLMFactory.get("antigravity").complete("s", "u")

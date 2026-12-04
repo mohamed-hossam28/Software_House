@@ -25,6 +25,7 @@ PROVIDER_DEFAULT_MODELS: dict[str, str] = {
     "claude_code": "sonnet",
     "codex": "gpt-6-luna",
     "opencode": "opencode/deepseek-v4.1-flash-free",
+    "antigravity": "gemini-4-hydrogen-medium",
     "open_router": "openai/gpt-oss-120b:free",
     "openrouter": "openai/gpt-oss-120b:free",
     "orca_router": "qwen/qwen3.8-27b-free",

@@ -11,6 +11,7 @@ _SDK_PROVIDERS: dict[str, str] = {
     "claude_code": "backend.providers.llm.claude_code.ClaudeCodeProvider",
     "codex": "backend.providers.llm.codex.CodexProvider",
     "opencode":    "backend.providers.llm.opencode.OpenCodeProvider",
+    "antigravity": "backend.providers.llm.antigravity.AntigravityProvider",
 }
 
 
