@@ -6,6 +6,10 @@ import sqlite3
 import threading
 import uuid
 import os
+import subprocess
+import sys
+import webbrowser
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -16,6 +20,7 @@ from langgraph.types import Command
 
 from backend.core.state import ProjectState, ProjectStatus
 from backend.core.workspace import Workspace
+from backend.core.runtime import RunSpec, default_app_runner
 from backend.graph.graph import build_graph
 
 
@@ -65,7 +70,8 @@ class AnswersRequest(BaseModel):
 
 
 class RunManager:
-    def __init__(self, root: Path, graph_factory=build_graph):
+    def __init__(self, root: Path, graph_factory=build_graph, preview_runner_factory=default_app_runner,
+                 open_browser=webbrowser.open, open_folder=None):
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(self.root / "runs.sqlite3", check_same_thread=False)
@@ -86,6 +92,70 @@ class RunManager:
         self.graph_factory = graph_factory
         self.graphs = {}
         self.lock = threading.RLock()
+        self.preview_runner_factory = preview_runner_factory
+        self.open_browser = open_browser
+        self.open_folder = open_folder or _open_folder
+        self.preview_runner = None
+        self.preview_run_id = None
+        self.preview_url = None
+        self.preview_errors = {}
+        self.preview_starting = None
+
+    def _output_path(self, run_id):
+        return (self.root / "workspaces" / run_id / "output").resolve()
+
+    def open_output(self, run_id):
+        with self.lock:
+            if self._row(run_id) is None:
+                raise HTTPException(404, "Run not found")
+            path = self._output_path(run_id)
+            path.mkdir(parents=True, exist_ok=True)
+            self.open_folder(path)
+            return {"output_path": str(path)}
+
+    def start_preview(self, run_id):
+        with self.lock:
+            detail = self.detail(run_id)
+            if self.preview_run_id == run_id and self.preview_runner is not None:
+                self.open_browser(self.preview_url)
+                return self.detail(run_id)
+            if detail["verification"]["status"] != "passed":
+                raise HTTPException(409, "Only verified runs can start a preview")
+            self.preview_starting = run_id
+            state = ProjectState(**self._graph(run_id).get_state({"configurable": {"thread_id": run_id}}).values)
+            runner = None
+            try:
+                runner = self.preview_runner_factory()
+                url = runner.start(Workspace(self.root / "workspaces" / run_id), RunSpec.from_state(state))
+                response = runner.client().get("/")
+                if response.status_code >= 500:
+                    raise RuntimeError(f"Preview returned HTTP {response.status_code}")
+            except Exception as exc:
+                if runner is not None:
+                    runner.stop()
+                self.preview_starting = None
+                self.preview_errors[run_id] = str(exc)
+                return self.detail(run_id)
+            old_runner = self.preview_runner
+            self.preview_runner, self.preview_run_id, self.preview_url = runner, run_id, url
+            self.preview_starting = None
+            self.preview_errors.pop(run_id, None)
+            if old_runner is not None:
+                old_runner.stop()
+            self.open_browser(url)
+            return self.detail(run_id)
+
+    def stop_preview(self):
+        with self.lock:
+            if self.preview_runner is not None:
+                self.preview_runner.stop()
+            self.preview_runner = self.preview_run_id = self.preview_url = None
+            return {"preview": None}
+
+    def close(self):
+        self.stop_preview()
+        self.checkpoint_db.close()
+        self.db.close()
 
     def _row(self, run_id):
         return self.db.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
@@ -159,7 +229,11 @@ class RunManager:
                 else:
                     state = ProjectState(**snapshot.values)
                     status = "failed" if state.status in (ProjectStatus.FAILED, ProjectStatus.COMPLETED_WITH_FAILURES) else "completed"
+                    if state.runtime.verdict.value in ("passed", "repaired"):
+                        self.preview_starting = run_id
                     self._update(run_id, status=status)
+            if not snapshot.interrupts and state.runtime.verdict.value in ("passed", "repaired"):
+                self.start_preview(run_id)
         except Exception:
             with self.lock:
                 self._update(run_id, status="failed")
@@ -189,7 +263,13 @@ class RunManager:
                 verification = {"status": "passed" if verdict in ("passed", "repaired") else "failed" if verdict == "failed" else "skipped"}
             elif state and state.current_agent == "runtime" and row["status"] in ACTIVE:
                 verification = {"status": "running"}
-            return {"run_id": run_id, "prompt": row["prompt"], "status": row["status"], "created_at": row["created_at"], "updated_at": row["updated_at"], "stages": stages, "agents": agents, "written_files": files, "clarification": clarification, "verification": verification, "preview": None, "output_path": str(self.root / "workspaces" / run_id / "output")}
+            preview = ({"status": "running", "run_id": run_id, "url": self.preview_url, "error": None}
+                       if self.preview_run_id == run_id else
+                       {"status": "starting", "run_id": run_id, "url": None, "error": None}
+                       if self.preview_starting == run_id else
+                       {"status": "failed", "run_id": run_id, "url": None, "error": self.preview_errors[run_id]}
+                       if run_id in self.preview_errors else None)
+            return {"run_id": run_id, "prompt": row["prompt"], "status": row["status"], "created_at": row["created_at"], "updated_at": row["updated_at"], "stages": stages, "agents": agents, "written_files": files, "clarification": clarification, "verification": verification, "preview": preview, "output_path": str(self._output_path(run_id))}
 
     def list(self):
         with self.lock:
@@ -233,9 +313,23 @@ class RunManager:
             return self.detail(run_id)
 
 
-def create_app(root: Path | None = None, graph_factory=build_graph) -> FastAPI:
-    app = FastAPI()
-    manager = RunManager(root or Path(__file__).resolve().parent.parent / "run_data", graph_factory)
+def _open_folder(path: Path) -> None:
+    if os.name == "nt":
+        os.startfile(path)
+    else:
+        subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(path)])
+
+
+def create_app(root: Path | None = None, graph_factory=build_graph, **manager_options) -> FastAPI:
+    manager = RunManager(root or Path(__file__).resolve().parent.parent / "run_data", graph_factory, **manager_options)
+    @asynccontextmanager
+    async def lifespan(app):
+        try:
+            yield
+        finally:
+            manager.close()
+
+    app = FastAPI(lifespan=lifespan)
     app.state.run_manager = manager
 
     @app.get("/api/runs")
@@ -257,5 +351,17 @@ def create_app(root: Path | None = None, graph_factory=build_graph) -> FastAPI:
     @app.post("/api/runs/{run_id}/cancel")
     def cancel_run(run_id: str):
         return manager.cancel(run_id)
+
+    @app.post("/api/runs/{run_id}/preview")
+    def start_preview(run_id: str):
+        return manager.start_preview(run_id)
+
+    @app.post("/api/preview/stop")
+    def stop_preview():
+        return manager.stop_preview()
+
+    @app.post("/api/runs/{run_id}/output/open")
+    def open_output(run_id: str):
+        return manager.open_output(run_id)
 
     return app

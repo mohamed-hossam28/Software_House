@@ -9,6 +9,7 @@ from langgraph.types import interrupt
 
 from backend.core.state import ProjectState
 from backend.run_api import create_app
+from backend.core.state import RuntimeResult, RuntimeVerdict
 
 
 def graph_factory(workspace, checkpointer):
@@ -135,3 +136,171 @@ def test_restart_marks_abandoned_generation_interrupted_and_keeps_files(tmp_path
     restarted = TestClient(create_app(tmp_path, graph_factory))
     assert restarted.get(f"/api/runs/{run_id}").json()["status"] == "interrupted"
     assert (output / "partial.txt").read_text(encoding="utf-8") == "saved"
+
+
+class PreviewRunner:
+    def __init__(self, url="http://127.0.0.1:9000", status=200, error=None):
+        self.url, self.status, self.error = url, status, error
+        self.starts = self.stops = 0
+
+    def start(self, workspace, spec):
+        self.starts += 1
+        if self.error:
+            raise self.error
+        return self.url
+
+    def client(self):
+        from httpx import Response
+        class Client:
+            def get(inner, path):
+                return Response(self.status)
+        return Client()
+
+    def stop(self):
+        self.stops += 1
+
+
+def preview_graph_factory(workspace, checkpointer):
+    graph = StateGraph(ProjectState)
+    graph.add_node("runtime", lambda state: {"runtime": RuntimeResult(verdict=RuntimeVerdict.PASSED)})
+    graph.add_edge(START, "runtime")
+    graph.add_edge("runtime", END)
+    return graph.compile(checkpointer=checkpointer)
+
+
+def verdict_graph_factory(verdict):
+    def factory(workspace, checkpointer):
+        graph = StateGraph(ProjectState)
+        graph.add_node("runtime", lambda state: {"runtime": RuntimeResult(verdict=verdict)})
+        graph.add_edge(START, "runtime")
+        graph.add_edge("runtime", END)
+        return graph.compile(checkpointer=checkpointer)
+    return factory
+
+
+def test_preview_pass_reopen_stop_and_output(tmp_path):
+    runner = PreviewRunner()
+    opened, folders = [], []
+    app = create_app(tmp_path, preview_graph_factory, preview_runner_factory=lambda: runner,
+                     open_browser=opened.append, open_folder=folders.append)
+    client = TestClient(app)
+    run_id = client.post("/api/runs", json={"prompt": "Build"}).json()["run_id"]
+    for _ in range(100):
+        detail = client.get(f"/api/runs/{run_id}").json()
+        if detail["preview"] and detail["preview"]["status"] == "running":
+            break
+        time.sleep(0.01)
+    assert detail["verification"]["status"] == "passed"
+    assert detail["preview"]["status"] == "running"
+    assert runner.starts == 1
+    assert client.post(f"/api/runs/{run_id}/preview").json()["preview"]["url"] == runner.url
+    assert opened == [runner.url, runner.url]
+    assert runner.starts == 1
+    path = tmp_path / "workspaces" / run_id / "output"
+    assert client.post(f"/api/runs/{run_id}/output/open").json() == {"output_path": str(path)}
+    assert folders == [path]
+    assert path.is_dir()
+    assert client.post("/api/preview/stop").json() == {"preview": None}
+    assert runner.stops == 1
+    assert client.get(f"/api/runs/{run_id}").json()["preview"] is None
+
+
+def test_preview_skip_gate_and_partial_output(tmp_path):
+    client = TestClient(create_app(tmp_path, graph_factory, open_folder=lambda path: None))
+    run_id = client.post("/api/runs", json={"prompt": "Build"}).json()["run_id"]
+    assert client.post(f"/api/runs/{run_id}/preview").status_code == 409
+    assert client.post(f"/api/runs/{run_id}/output/open").status_code == 200
+
+
+def test_preview_failed_and_skipped_verification_cannot_start(tmp_path):
+    for verdict in (RuntimeVerdict.FAILED, RuntimeVerdict.SKIPPED):
+        app = create_app(tmp_path / verdict.value, verdict_graph_factory(verdict),
+                         preview_runner_factory=lambda: PreviewRunner(), open_browser=lambda url: None)
+        client = TestClient(app)
+        run_id = client.post("/api/runs", json={"prompt": "Build"}).json()["run_id"]
+        for _ in range(100):
+            detail = client.get(f"/api/runs/{run_id}").json()
+            if detail["status"] in ("completed", "failed"):
+                break
+            time.sleep(0.01)
+        assert detail["verification"]["status"] == verdict.value
+        assert detail["preview"] is None
+        assert client.post(f"/api/runs/{run_id}/preview").status_code == 409
+
+
+def test_preview_start_error_is_separate_from_verification(tmp_path):
+    runner = PreviewRunner(error=RuntimeError("Docker unavailable"))
+    app = create_app(tmp_path, preview_graph_factory, preview_runner_factory=lambda: runner,
+                     open_browser=lambda url: None)
+    client = TestClient(app)
+    run_id = client.post("/api/runs", json={"prompt": "Build"}).json()["run_id"]
+    for _ in range(100):
+        detail = client.get(f"/api/runs/{run_id}").json()
+        if detail["preview"] and detail["preview"]["status"] == "failed":
+            break
+        time.sleep(0.01)
+    assert detail["verification"]["status"] == "passed"
+    assert detail["preview"]["error"] == "Docker unavailable"
+    assert runner.stops == 1
+
+
+def test_preview_readiness_failure_preserves_live_preview(tmp_path):
+    runners = [PreviewRunner(), PreviewRunner(status=503)]
+    opened = []
+    app = create_app(tmp_path, preview_graph_factory, preview_runner_factory=lambda: runners.pop(0),
+                     open_browser=opened.append)
+    client = TestClient(app)
+    first = client.post("/api/runs", json={"prompt": "First"}).json()["run_id"]
+    for _ in range(100):
+        if (client.get(f"/api/runs/{first}").json()["preview"] or {}).get("status") == "running":
+            break
+        time.sleep(0.01)
+    second = client.post("/api/runs", json={"prompt": "Second"}).json()["run_id"]
+    for _ in range(100):
+        result = client.get(f"/api/runs/{second}").json()["preview"]
+        if result and result["status"] == "failed":
+            break
+        time.sleep(0.01)
+    assert result["status"] == "failed"
+    assert "503" in result["error"]
+    assert client.get(f"/api/runs/{first}").json()["preview"]["status"] == "running"
+    assert len(opened) == 1
+    app.state.run_manager.close()
+
+
+def test_ready_replacement_stops_previous_preview(tmp_path):
+    first_runner = PreviewRunner(url="http://127.0.0.1:9001")
+    second_runner = PreviewRunner(url="http://127.0.0.1:9002")
+    runners = iter((first_runner, second_runner))
+    opened = []
+    app = create_app(tmp_path, preview_graph_factory, preview_runner_factory=lambda: next(runners),
+                     open_browser=opened.append)
+    client = TestClient(app)
+    first = client.post("/api/runs", json={"prompt": "First"}).json()["run_id"]
+    for _ in range(100):
+        if (client.get(f"/api/runs/{first}").json()["preview"] or {}).get("status") == "running":
+            break
+        time.sleep(0.01)
+    second = client.post("/api/runs", json={"prompt": "Second"}).json()["run_id"]
+    for _ in range(100):
+        if (client.get(f"/api/runs/{second}").json()["preview"] or {}).get("status") == "running":
+            break
+        time.sleep(0.01)
+    assert first_runner.stops == 1
+    assert second_runner.stops == 0
+    assert opened == [first_runner.url, second_runner.url]
+    assert client.get(f"/api/runs/{first}").json()["preview"] is None
+    app.state.run_manager.close()
+
+
+def test_shutdown_stops_preview(tmp_path):
+    runner = PreviewRunner()
+    with TestClient(create_app(tmp_path, preview_graph_factory, preview_runner_factory=lambda: runner,
+                               open_browser=lambda url: None)) as client:
+        run_id = client.post("/api/runs", json={"prompt": "Build"}).json()["run_id"]
+        for _ in range(100):
+            if (client.get(f"/api/runs/{run_id}").json()["preview"] or {}).get("status") == "running":
+                break
+            time.sleep(0.01)
+        assert runner.stops == 0
+    assert runner.stops == 1
