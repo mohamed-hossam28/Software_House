@@ -209,7 +209,13 @@ class RunManager:
             questions = snapshot.interrupts[0].value["questions"]
             if len(submission.answers) != len(questions) or [a.id for a in submission.answers] != [str(i) for i in range(len(questions))] or any(not a.answer.strip() for a in submission.answers):
                 raise HTTPException(422, "Submit one nonempty answer per question")
-            self._update(run_id, status="queued")
+            updated = self.db.execute(
+                "UPDATE runs SET status='queued', updated_at=? WHERE run_id=? AND status='waiting_for_clarification' AND round=?",
+                (_now(), run_id, submission.round),
+            )
+            self.db.commit()
+            if updated.rowcount != 1:
+                raise HTTPException(409, "Clarification is no longer active")
             threading.Thread(target=self._run, args=(run_id, [a.answer.strip() for a in submission.answers]), daemon=True).start()
             return self.detail(run_id)
 
@@ -219,9 +225,11 @@ class RunManager:
             if row is None:
                 raise HTTPException(404, "Run not found")
             if row["status"] in ("queued", "waiting_for_clarification"):
-                self._update(run_id, status="cancelled")
+                self.db.execute("UPDATE runs SET status='cancelled', updated_at=? WHERE run_id=? AND status IN ('queued','waiting_for_clarification')", (_now(), run_id))
+                self.db.commit()
             elif row["status"] == "running":
-                self._update(run_id, status="cancelling")
+                self.db.execute("UPDATE runs SET status='cancelling', updated_at=? WHERE run_id=? AND status='running'", (_now(), run_id))
+                self.db.commit()
             return self.detail(run_id)
 
 
