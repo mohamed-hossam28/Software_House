@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 import threading
 import uuid
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -24,6 +25,29 @@ STAGES = ("requirements", "architecture", "planner", "database", "backend", "fro
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _process_alive(pid: int) -> bool:
+    if not pid:
+        return False
+    if os.name == "nt":
+        import ctypes
+
+        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return False
+        code = ctypes.c_ulong()
+        try:
+            return bool(ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
 
 
 class StartRequest(BaseModel):
@@ -47,9 +71,14 @@ class RunManager:
         self.db = sqlite3.connect(self.root / "runs.sqlite3", check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.execute("CREATE TABLE IF NOT EXISTS runs (run_id TEXT PRIMARY KEY, prompt TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, stage TEXT, round INTEGER NOT NULL DEFAULT 0)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS runs (run_id TEXT PRIMARY KEY, prompt TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, stage TEXT, round INTEGER NOT NULL DEFAULT 0, owner_pid INTEGER)")
+        if "owner_pid" not in {row["name"] for row in self.db.execute("PRAGMA table_info(runs)")}:
+            self.db.execute("ALTER TABLE runs ADD COLUMN owner_pid INTEGER")
         self.db.execute("CREATE TABLE IF NOT EXISTS completed_stages (run_id TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY (run_id, name))")
-        self.db.execute("UPDATE runs SET status='interrupted', updated_at=? WHERE status IN ('queued','running','cancelling')", (_now(),))
+        generating = self.db.execute("SELECT owner_pid FROM runs WHERE status IN ('queued','running','cancelling')").fetchall()
+        if any(row["owner_pid"] and row["owner_pid"] != os.getpid() and _process_alive(row["owner_pid"]) for row in generating):
+            raise RuntimeError("A Build run is active in another server process")
+        self.db.execute("UPDATE runs SET status='interrupted', updated_at=? WHERE status IN ('queued','running','cancelling') AND (owner_pid IS NULL OR owner_pid != ?)", (_now(), os.getpid()))
         self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_active_run ON runs ((1)) WHERE status IN ('queued','running','waiting_for_clarification','cancelling')")
         self.db.commit()
         self.checkpoint_db = sqlite3.connect(self.root / "checkpoints.sqlite3", check_same_thread=False)
@@ -85,7 +114,7 @@ class RunManager:
             run_id = str(uuid.uuid4())
             now = _now()
             try:
-                self.db.execute("INSERT INTO runs (run_id,prompt,status,created_at,updated_at) VALUES (?,?,?,?,?)", (run_id, prompt, "queued", now, now))
+                self.db.execute("INSERT INTO runs (run_id,prompt,status,created_at,updated_at,owner_pid) VALUES (?,?,?,?,?,?)", (run_id, prompt, "queued", now, now, os.getpid()))
             except sqlite3.IntegrityError:
                 active = self.db.execute("SELECT run_id FROM runs WHERE status IN ('queued','running','waiting_for_clarification','cancelling') LIMIT 1").fetchone()
                 if active:
