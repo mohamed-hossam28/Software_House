@@ -9,7 +9,9 @@ The browser API is same-origin. `src/lib/api.ts` owns all requests and types:
 | GET | `/api/runs` | — | `{ "runs": BuildRun[] }` |
 | POST | `/api/runs` | `{ "prompt": string }` | `{ "run_id": string }` |
 | GET | `/api/runs/{run_id}` | — | `BuildRun` |
+| POST | `/api/runs/{run_id}/clarification` | `{ "round": number, "answers": [{ "id": string, "answer": string }] }` | `BuildRun` |
+| POST | `/api/runs/{run_id}/cancel` | — | `BuildRun` |
 
-`BuildRun` includes `run_id`, `prompt`, `status`, `created_at`, `updated_at`, `stages`, `written_files`, `clarification`, `verification`, `preview`, and `output_path`. See the type for field detail. The test-only fixtures in `src/test/fixtures.ts` cover running, waiting, completed, preview failure, and interruption. No fixture data is used in the app.
+`BuildRun` includes `run_id`, `prompt`, `status`, `created_at`, `updated_at`, `stages`, `agents`, `written_files`, `clarification`, `verification`, `preview`, and `output_path`. See the type for field detail. The test-only fixtures in `src/test/fixtures.ts` cover running, waiting, completed, preview failure, and interruption. No fixture data is used in the app.
 
 Run `npm run typecheck` and `npm test` before building.

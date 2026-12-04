@@ -90,6 +90,14 @@ h1 { margin: 25px 0 18px; font-size: clamp(38px, 5.5vw, 68px); line-height: 1.1;
 .pill { display: inline-block; padding: 5px 9px; border-radius: 6px; color: #ffd891; background: #bd813c22; font-size: 12px; font-weight: 700; }
 .clarification ul { padding-left: 20px; }
 .clarification li { margin-top: 10px; }
+.clarification-field { margin-top: 16px; }
+.clarification-field label { display: block; margin-bottom: 8px; font-weight: 700; }
+.clarification-field textarea { display: block; width: 100%; min-height: 88px; padding: 12px; resize: vertical; color: var(--foreground); background: #0f1725; border: 1px solid var(--border); border-radius: 8px; }
+.clarification-field textarea:focus-visible { border-color: var(--accent); }
+.action-button { min-height: 46px; margin-top: 16px; padding: 10px 18px; border: 0; border-radius: 8px; background: var(--accent); color: var(--accent-text); font: inherit; font-weight: 700; cursor: pointer; }
+.action-button:disabled { opacity: .58; cursor: not-allowed; }
+.agent-progress { margin-top: 24px; }
+.agent-progress h3 { font-size: 16px; margin-bottom: 10px; }
 .output-path { overflow-wrap: anywhere; padding: 10px 12px; border-radius: 7px; color: var(--muted); background: #0f1725; font: 12px/1.5 Consolas, monospace; }
 .file-list li { padding: 9px 0; border-top: 1px solid var(--border); overflow-wrap: anywhere; font: 13px/1.4 Consolas, monospace; }
 .result-row { display: flex; justify-content: space-between; gap: 14px; padding: 13px 0; border-top: 1px solid var(--border); }

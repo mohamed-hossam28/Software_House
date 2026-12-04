@@ -1,9 +1,60 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { api, runIdFromPath, type BuildRun } from "@/lib/api";
+import { api, ApiError, runIdFromPath, type BuildRun, type Clarification } from "@/lib/api";
 
 const ACTIVE = new Set(["queued", "running", "waiting_for_clarification", "cancelling"]);
+
+function ClarificationForm({ runId, clarification, onUpdate }: { runId: string; clarification: Clarification; onUpdate: (run: BuildRun) => void }) {
+  const [answers, setAnswers] = useState<Record<string, string>>({});
+  const [error, setError] = useState("");
+  const [pending, setPending] = useState(false);
+  const [stale, setStale] = useState(false);
+
+  async function submit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setPending(true);
+    setError("");
+    try {
+      const updated = await api.submitClarification(runId, clarification.round, clarification.questions.map((question) => ({ id: question.id, answer: answers[question.id]?.trim() ?? "" })));
+      onUpdate(updated);
+    } catch (cause) {
+      if (cause instanceof ApiError && cause.status === 409) {
+        setStale(true);
+        setError("This clarification round changed. Refresh the run before answering again.");
+      } else {
+        setError(cause instanceof Error ? cause.message : "Could not submit answers.");
+      }
+    } finally {
+      setPending(false);
+    }
+  }
+
+  async function refresh() {
+    setPending(true);
+    try {
+      onUpdate(await api.getRun(runId));
+      setStale(false);
+      setError("");
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not refresh this Build run.");
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return <form className="clarification" onSubmit={submit}>
+    <span className="pill">Clarification round {clarification.round}</span>
+    <p className="muted">The Requirements agent needs more detail to continue.</p>
+    {error && <p className="error" role="alert">{error}</p>}
+    {clarification.questions.map((question) => <div className="clarification-field" key={question.id}>
+      <label htmlFor={`answer-${question.id}`}>{question.prompt}</label>
+      <textarea id={`answer-${question.id}`} value={answers[question.id] ?? ""} required disabled={pending || stale} onChange={(event) => setAnswers((current) => ({ ...current, [question.id]: event.target.value }))} />
+    </div>)}
+    {stale ? <button className="secondary-button" type="button" onClick={refresh} disabled={pending}>Refresh run</button>
+      : <button className="action-button" type="submit" disabled={pending}>{pending ? "Submitting answers…" : "Submit answers"}</button>}
+  </form>;
+}
 
 export function RunPage({ pathname }: { pathname: string }) {
   const runId = runIdFromPath(pathname);
@@ -11,6 +62,27 @@ export function RunPage({ pathname }: { pathname: string }) {
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   const [retry, setRetry] = useState(0);
+  const [actionError, setActionError] = useState("");
+  const [cancelling, setCancelling] = useState(false);
+
+  async function cancel() {
+    if (!runId) return;
+    setCancelling(true);
+    setActionError("");
+    try {
+      setRun(await api.cancelRun(runId));
+      setRetry((value) => value + 1);
+    } catch (cause) {
+      if (cause instanceof ApiError && cause.status === 409) {
+        try { setRun(await api.getRun(runId)); }
+        catch { setActionError("Run state changed. Try refreshing the page."); }
+      } else {
+        setActionError(cause instanceof Error ? cause.message : "Could not cancel this Build run.");
+      }
+    } finally {
+      setCancelling(false);
+    }
+  }
 
   useEffect(() => {
     if (!runId) {
@@ -83,18 +155,17 @@ export function RunPage({ pathname }: { pathname: string }) {
                   ))}
                 </ol>
               )}
+              {run.agents && run.agents.length > 0 && <div className="agent-progress"><h3>Coding agents</h3><ul className="stage-list">{run.agents.map((agent) => <li key={agent.name}><span className="stage-name">{agent.name}</span><span className="stage-status">{agent.status}</span></li>)}</ul></div>}
             </section>
             <section className="panel controls-panel" aria-labelledby="controls-title">
               <div className="panel-heading"><span className="section-kicker">02 / ACTIVE RUN</span><h2 id="controls-title">Build controls</h2></div>
-              {run.clarification ? (
-                <div className="clarification">
-                  <span className="pill">Clarification round {run.clarification.round}</span>
-                  <p className="muted">The Requirements agent needs more detail to continue.</p>
-                  <ul>{run.clarification.questions.map((question) => <li key={question.id}>{question.prompt}</li>)}</ul>
-                </div>
+              {run.status === "waiting_for_clarification" && run.clarification ? (
+                <ClarificationForm key={run.clarification.round} runId={run.run_id} clarification={run.clarification} onUpdate={setRun} />
               ) : (
-                <p className="muted">{ACTIVE.has(run.status) ? "The build is progressing. Controls and questions appear here when needed." : "This Build run is no longer active."}</p>
+                <p className="muted">{run.status === "cancelling" ? "Cancellation requested. Waiting for the build to stop…" : run.status === "cancelled" ? "Build cancelled. Written files remain available below." : run.status === "interrupted" ? "Build interrupted. Written files remain available below." : ACTIVE.has(run.status) ? "The build is progressing. Questions appear here when needed." : "This Build run is no longer active."}</p>
               )}
+              {actionError && <p className="error" role="alert">{actionError}</p>}
+              {["queued", "running", "waiting_for_clarification"].includes(run.status) && <button className="secondary-button" type="button" onClick={cancel} disabled={cancelling}>{cancelling ? "Cancelling…" : "Cancel build"}</button>}
             </section>
             <section className="panel files-panel" aria-labelledby="files-title">
               <div className="panel-heading"><span className="section-kicker">03 / OUTPUT</span><h2 id="files-title">Written files</h2></div>

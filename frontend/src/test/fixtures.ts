@@ -13,6 +13,11 @@ export const runningRun: BuildRun = {
     { name: "Coding", status: "pending" },
     { name: "Runtime verification", status: "pending" },
   ],
+  agents: [
+    { name: "Database", status: "completed" },
+    { name: "Backend", status: "running" },
+    { name: "Frontend", status: "pending" },
+  ],
   written_files: [{ path: "backend/main.py", written: true }],
   clarification: null,
   verification: { status: "pending" },
