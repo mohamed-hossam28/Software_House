@@ -5,6 +5,7 @@
 
 # ── Orchestration ──────────────────────────────
 langgraph==1.2.7
+langgraph-checkpoint-sqlite>=3.0,<4
 
 # ── LLM Providers ─────────────────────────────
 anthropic==0.113.0

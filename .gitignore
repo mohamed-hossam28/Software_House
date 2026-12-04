@@ -209,6 +209,7 @@ __marimo__/
 project_context.md
 SESSION_MEMORY.md
 output
+run_data/
 project_req.md
 .agents
 skills-lock.json
