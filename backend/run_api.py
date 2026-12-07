@@ -141,12 +141,12 @@ class RunManager:
             if self.preview_run_id == run_id and self.preview_runner is not None:
                 self.open_browser(self.preview_url)
                 return self.detail(run_id)
-            if detail["verification"]["status"] != "passed":
-                raise HTTPException(409, "Only verified runs can start a preview")
+            if detail["status"] in ACTIVE:
+                raise HTTPException(409, "Wait for the build to finish before starting a preview")
             self.preview_starting = run_id
-            state = ProjectState(**self._graph(run_id).get_state({"configurable": {"thread_id": run_id}}).values)
             runner = None
             try:
+                state = ProjectState(**self._graph(run_id).get_state({"configurable": {"thread_id": run_id}}).values)
                 runner = self.preview_runner_factory()
                 url = runner.start(Workspace(self.root / "workspaces" / run_id), RunSpec.from_state(state))
                 response = runner.client().get("/")
@@ -185,6 +185,9 @@ class RunManager:
         return self.db.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
 
     def _update(self, run_id, **values):
+        if values.get("status") in ("failed", "cancelled") and not self.closing:
+            if any(path.is_file() for path in self._output_path(run_id).rglob("*")):
+                self.preview_starting = run_id
         values["updated_at"] = _now()
         columns = ", ".join(f"{key}=?" for key in values)
         self.db.execute(f"UPDATE runs SET {columns} WHERE run_id=?", (*values.values(), run_id))
@@ -255,15 +258,22 @@ class RunManager:
                 else:
                     state = ProjectState(**snapshot.values)
                     status = "failed" if state.status in (ProjectStatus.FAILED, ProjectStatus.COMPLETED_WITH_FAILURES) else "completed"
-                    if state.runtime.verdict.value in ("passed", "repaired"):
-                        self.preview_starting = run_id
+                    self.preview_starting = run_id
                     self._update(run_id, status=status)
-            if not snapshot.interrupts and state.runtime.verdict.value in ("passed", "repaired") and not self.closing:
-                self.start_preview(run_id)
         except Exception:
             with self.lock:
                 self._update(run_id, status="failed")
             raise
+        finally:
+            with self.lock:
+                row = self._row(run_id)
+                if row and row["status"] not in ACTIVE and not self.closing:
+                    output = self._output_path(run_id)
+                    detail = self.detail(run_id)
+                    if detail["written_files"] or any(path.is_file() for path in output.rglob("*")) or detail["verification"]["status"] == "passed":
+                        self.start_preview(run_id)
+                    elif self.preview_starting == run_id:
+                        self.preview_starting = None
 
     def detail(self, run_id):
         with self.lock:
@@ -281,13 +291,16 @@ class RunManager:
             if state:
                 files = [{"path": path, "written": file.written} for path, file in state.code_manifest.files.items() if file.written]
             completed = {item["name"] for item in self.db.execute("SELECT name FROM completed_stages WHERE run_id=?", (run_id,))}
-            stages = [{"name": name, "status": "completed" if name in completed else "running" if state and name == state.current_agent and row["status"] in ACTIVE else "pending"} for name in STAGES]
+            # Checkpoint state describes the last completed node; next identifies
+            # the nodes currently executing, including parallel Coding agents.
+            running = set(snapshot.next) if row["status"] in ("running", "cancelling") else set()
+            stages = [{"name": name, "status": "running" if name in running else "completed" if name in completed else "pending"} for name in STAGES]
             agents = [{"name": name, "status": next(stage["status"] for stage in stages if stage["name"] == name)} for name in ("database", "backend", "frontend")]
             verification = {"status": "pending"}
             if "runtime" in completed and state:
                 verdict = state.runtime.verdict.value
                 verification = {"status": "passed" if verdict in ("passed", "repaired") else "failed" if verdict == "failed" else "skipped"}
-            elif state and state.current_agent == "runtime" and row["status"] in ACTIVE:
+            elif "runtime" in running:
                 verification = {"status": "running"}
             preview = ({"status": "running", "run_id": run_id, "url": self.preview_url, "error": None}
                        if self.preview_run_id == run_id else

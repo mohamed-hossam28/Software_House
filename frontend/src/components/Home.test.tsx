@@ -49,3 +49,47 @@ it("loads recent runs and links each one to its direct URL", async () => {
   fireEvent.click(link);
   expect(activated).toHaveBeenCalledWith("/runs/run-123");
 });
+
+it("toggles past builds without losing the prompt", async () => {
+  vi.mocked(fetch).mockImplementation(async () => new Response(JSON.stringify({ runs: [completedRun] }), { status: 200 }));
+  render(<Home />);
+  await screen.findByRole("link", { name: /build a simple task tracker/i });
+  fireEvent.change(screen.getByLabelText(/describe the app/i), { target: { value: "Keep this draft" } });
+  fireEvent.click(screen.getByRole("button", { name: "Close sidebar" }));
+  expect(screen.queryByRole("complementary", { name: "Past builds" })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Open sidebar" }));
+  expect(screen.getByRole("complementary", { name: "Past builds" })).toBeInTheDocument();
+  expect(screen.getByLabelText(/describe the app/i)).toHaveValue("Keep this draft");
+});
+
+it("uses a suggested idea in the composer and returns focus to the toggle on close", async () => {
+  vi.mocked(fetch).mockImplementation(async () => new Response(JSON.stringify({ runs: [] }), { status: 200 }));
+  render(<Home />);
+  fireEvent.click(screen.getByRole("button", { name: /task tracker/i }));
+  expect((screen.getByLabelText(/describe the app/i) as HTMLTextAreaElement).value).toContain("task tracker");
+  expect(screen.getByLabelText(/describe the app/i)).toHaveFocus();
+  fireEvent.keyDown(screen.getByRole("complementary", { name: "Past builds" }), { key: "Escape" });
+  await waitFor(() => expect(screen.getByRole("button", { name: "Open sidebar" })).toHaveFocus());
+  expect(screen.getByRole("button", { name: "Open sidebar" })).toHaveAttribute("aria-expanded", "false");
+});
+
+it("opens a mobile drawer with keyboard focus contained and restores focus on Escape", async () => {
+  vi.stubGlobal("matchMedia", vi.fn(() => ({ matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() })));
+  vi.mocked(fetch).mockImplementation(async () => new Response(JSON.stringify({ runs: [] }), { status: 200 }));
+  render(<Home />);
+  expect(screen.queryByRole("dialog", { name: "Past builds" })).not.toBeInTheDocument();
+  const toggle = screen.getByRole("button", { name: "Open sidebar" });
+  fireEvent.click(toggle);
+  const drawer = screen.getByRole("dialog", { name: "Past builds" });
+  expect(drawer).toHaveAttribute("aria-modal", "true");
+  expect(screen.getByRole("button", { name: "Close sidebar" })).toHaveFocus();
+  expect(document.body.style.overflow).toBe("hidden");
+  await screen.findByText("No builds yet");
+  const last = screen.getByRole("link", { name: "New build" });
+  last.focus();
+  fireEvent.keyDown(last, { key: "Tab" });
+  expect(drawer.querySelector("a")).toHaveFocus();
+  fireEvent.keyDown(drawer, { key: "Escape" });
+  expect(toggle).toHaveFocus();
+  expect(document.body.style.overflow).toBe("");
+});

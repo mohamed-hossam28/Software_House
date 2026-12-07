@@ -1,11 +1,15 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { RunPage } from "./RunPage";
+import { api } from "@/lib/api";
 import Page from "@/app/runs/page";
 import { cancelledRun, cancellingRun, completedRun, failedRun, interruptedRun, previewFailedRun, previewStartingRun, previewStoppedRun, runningRun, waitingRun } from "@/test/fixtures";
 
-beforeEach(() => vi.stubGlobal("fetch", vi.fn()));
-afterEach(() => vi.unstubAllGlobals());
+beforeEach(() => {
+  vi.stubGlobal("fetch", vi.fn());
+  vi.spyOn(api, "listRuns").mockResolvedValue([]);
+});
+afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 it("loads a run from its URL and renders progress and written files", async () => {
   window.history.replaceState({}, "", "/runs/run-123");
@@ -118,13 +122,13 @@ it("shows a backend preview failure after a start request", async () => {
   expect(screen.getByRole("button", { name: "Start App preview" })).toBeInTheDocument();
 });
 
-it("shows failed verification and partial output without offering preview start", async () => {
+it("shows failed verification and partial output with preview start available", async () => {
   vi.mocked(fetch).mockResolvedValueOnce(new Response(JSON.stringify(failedRun), { status: 200 }))
     .mockResolvedValueOnce(new Response(JSON.stringify({ output_path: failedRun.output_path }), { status: 200 }));
   render(<RunPage pathname="/runs/run-123" />);
   expect(await screen.findByText("The generated app did not pass verification.")).toBeInTheDocument();
   expect(screen.getByText("backend/main.py")).toBeInTheDocument();
-  expect(screen.queryByRole("button", { name: "Start App preview" })).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Start App preview" })).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Open output folder" }));
   await waitFor(() => expect(fetch).toHaveBeenCalledWith("/api/runs/run-123/output/open", expect.objectContaining({ method: "POST" })));
 });
@@ -134,5 +138,22 @@ it("shows skipped verification and keeps partial output accessible", async () =>
   render(<RunPage pathname="/runs/run-123" />);
   expect(await screen.findByText("Build stopped after a server restart.")).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Open output folder" })).toBeInTheDocument();
-  expect(screen.queryByRole("button", { name: "Start App preview" })).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Start App preview" })).toBeInTheDocument();
+});
+
+it("highlights the running phase and coding agent", async () => {
+  vi.mocked(fetch).mockResolvedValue(new Response(JSON.stringify(runningRun), { status: 200 }));
+  render(<RunPage pathname="/runs/run-123" />);
+  expect((await screen.findByText("Planning")).closest("li")).toHaveAttribute("aria-current", "step");
+  expect(screen.getByText("Backend").closest("li")).toHaveClass("phase-running");
+  expect(screen.getByText("Frontend").closest("li")).not.toHaveClass("phase-running");
+});
+
+it.each([failedRun, cancelledRun, interruptedRun])("allows preview startup for $status builds", async (run) => {
+  vi.mocked(fetch).mockResolvedValueOnce(new Response(JSON.stringify(run), { status: 200 }))
+    .mockResolvedValueOnce(new Response(JSON.stringify({ ...run, preview: completedRun.preview }), { status: 200 }));
+  render(<RunPage pathname="/runs/run-123" />);
+  fireEvent.click(await screen.findByRole("button", { name: "Start App preview" }));
+  expect(await screen.findByRole("link", { name: /Open App preview/ })).toBeInTheDocument();
+  expect(fetch).toHaveBeenCalledWith("/api/runs/run-123/preview", expect.objectContaining({ method: "POST" }));
 });

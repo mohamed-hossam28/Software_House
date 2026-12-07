@@ -78,18 +78,23 @@ def test_generating_cancel_waits_for_node_boundary(tmp_path):
         graph.add_edge("backend", END)
         return graph.compile(checkpointer=checkpointer)
 
-    client = TestClient(create_app(tmp_path, slow_graph_factory))
+    runner, opened = PreviewRunner(), []
+    client = TestClient(create_app(tmp_path, slow_graph_factory, preview_runner_factory=lambda: runner, open_browser=opened.append))
     run_id = client.post("/api/runs", json={"prompt": "Build"}).json()["run_id"]
     assert entered.wait(5)
+    detail = client.get(f"/api/runs/{run_id}").json()
+    assert next(stage for stage in detail["stages"] if stage["name"] == "backend")["status"] == "running"
     assert client.post(f"/api/runs/{run_id}/cancel").json()["status"] == "cancelling"
     assert client.post("/api/runs", json={"prompt": "Next"}).json()["run_id"] == run_id
     release.set()
     for _ in range(100):
-        if client.get(f"/api/runs/{run_id}").json()["status"] == "cancelled":
+        if (client.get(f"/api/runs/{run_id}").json()["preview"] or {}).get("status") == "running":
             break
         time.sleep(0.01)
     assert client.get(f"/api/runs/{run_id}").json()["status"] == "cancelled"
     assert (tmp_path / "workspaces" / run_id / "output" / "backend" / "partial.py").read_text() == "value = 1\n"
+    assert runner.starts == 1
+    assert opened == [runner.url]
 
 
 def test_old_round_cannot_answer_new_clarification(tmp_path):
@@ -170,6 +175,7 @@ def preview_graph_factory(workspace, checkpointer):
 
 def verdict_graph_factory(verdict):
     def factory(workspace, checkpointer):
+        workspace.write("output/backend/main.py", "# Generated app\n")
         graph = StateGraph(ProjectState)
         graph.add_node("runtime", lambda state: {"runtime": RuntimeResult(verdict=verdict)})
         graph.add_edge(START, "runtime")
@@ -212,7 +218,7 @@ def test_preview_skip_gate_and_partial_output(tmp_path):
     assert client.post(f"/api/runs/{run_id}/output/open").status_code == 200
 
 
-def test_preview_failed_and_skipped_verification_cannot_start(tmp_path):
+def test_preview_failed_and_skipped_verification_can_start(tmp_path):
     for verdict in (RuntimeVerdict.FAILED, RuntimeVerdict.SKIPPED):
         app = create_app(tmp_path / verdict.value, verdict_graph_factory(verdict),
                          preview_runner_factory=lambda: PreviewRunner(), open_browser=lambda url: None)
@@ -220,12 +226,14 @@ def test_preview_failed_and_skipped_verification_cannot_start(tmp_path):
         run_id = client.post("/api/runs", json={"prompt": "Build"}).json()["run_id"]
         for _ in range(100):
             detail = client.get(f"/api/runs/{run_id}").json()
-            if detail["status"] in ("completed", "failed"):
+            if (detail["preview"] or {}).get("status") == "running":
                 break
             time.sleep(0.01)
         assert detail["verification"]["status"] == verdict.value
-        assert detail["preview"] is None
-        assert client.post(f"/api/runs/{run_id}/preview").status_code == 409
+        assert detail["preview"]["status"] == "running"
+        result = client.post(f"/api/runs/{run_id}/preview")
+        assert result.status_code == 200
+        assert result.json()["preview"]["status"] == "running"
 
 
 def test_preview_start_error_is_separate_from_verification(tmp_path):

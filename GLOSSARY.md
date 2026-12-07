@@ -37,7 +37,7 @@ _Avoid_: tester, QA agent, test writer
 ### Runtime verification
 
 **App preview**:
-A running instance of the generated app that the user can open locally after Runtime verification passes. It starts without data created by verification.
+A running instance of the generated app that the user can open locally after a Build run finishes, regardless of its verification outcome. It starts without data created by verification.
 _Avoid_: test instance, deployment
 
 **Runtime verification**:
