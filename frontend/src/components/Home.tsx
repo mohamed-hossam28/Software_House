@@ -35,9 +35,9 @@ export function Home({ navigate = (path) => window.location.assign(path) }: { na
   return <WorkspaceShell home>
     <section className="welcome" aria-labelledby="page-title">
       <span className="welcome-icon"><Icon name="code" width="30" height="30" /></span>
-      <p className="welcome-kicker">A little idea. A working app.</p>
+      <p className="welcome-kicker">Local approval demo</p>
       <h1 id="page-title">What would you like to build?</h1>
-      <p className="lede">Describe your idea. Your agents will take it from here.</p>
+      <p className="lede">Review and approve your request in a scripted build. This demo stops before code generation.</p>
       <div className="suggestion-list" aria-label="Ideas to get started">
         {suggestions.map((suggestion) => <button key={suggestion.title} className="suggestion" type="button" onClick={() => { setPrompt(suggestion.prompt); input.current?.focus(); }}>
           <span>{suggestion.title}</span><small>{suggestion.detail}</small>
@@ -51,7 +51,7 @@ export function Home({ navigate = (path) => window.location.assign(path) }: { na
           onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }}
           placeholder="Describe the app you want to build..." rows={3} required aria-describedby={submitError ? "prompt-help submit-error" : "prompt-help"} />
         <div className="composer-toolbar">
-          <span className="composer-caption"><Icon name="sparkles" width="16" height="16" /> Build with AI</span>
+          <span className="composer-caption"><Icon name="sparkles" width="16" height="16" /> Review request</span>
           <button className="send-button" type="submit" aria-label={submitting ? "Starting build" : "Start build"} disabled={submitting || !prompt.trim()}>
             {submitting ? <span className="activity-spinner" aria-hidden="true" /> : <Icon name="send" />}
           </button>
@@ -59,7 +59,7 @@ export function Home({ navigate = (path) => window.location.assign(path) }: { na
         {submitError && <p className="error" id="submit-error" role="alert">{submitError}</p>}
       </form>
       <p className="composer-help" id="prompt-help">Enter to build <span aria-hidden="true">/</span> Shift + Enter for a new line</p>
-      <p className="workspace-footnote">Build locally. Return to any build from the sidebar.</p>
+      <p className="workspace-footnote">Stopping the server loses unfinished progress.</p>
     </div>
   </WorkspaceShell>;
 }

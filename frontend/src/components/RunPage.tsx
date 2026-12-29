@@ -6,7 +6,7 @@ import { api, ApiError, runIdFromPath, type BuildRun, type Clarification } from 
 import { WorkspaceShell } from "./WorkspaceShell";
 import { Icon } from "./Icon";
 
-const ACTIVE = new Set(["queued", "running", "waiting_for_clarification", "cancelling"]);
+const ACTIVE = new Set(["queued", "running", "waiting_for_user", "waiting_for_clarification", "cancelling"]);
 
 function ClarificationForm({ runId, clarification, onUpdate }: { runId: string; clarification: Clarification; onUpdate: (run: BuildRun) => void }) {
   const [answers, setAnswers] = useState<Record<string, string>>({});
@@ -114,6 +114,22 @@ export function RunPage({ pathname }: { pathname: string }) {
     }
   }
 
+  const [approving, setApproving] = useState(false);
+
+  async function approve() {
+    if (!run?.decision_id || !run.revision || approving || cancelling) return;
+    setApproving(true);
+    setActionError("");
+    try {
+      setRun(await api.approve(run.run_id, run.revision, run.decision_id));
+    } catch (cause) {
+      setActionError(cause instanceof Error ? cause.message : "Could not approve this request.");
+    } finally {
+      setRetry((value) => value + 1);
+      setApproving(false);
+    }
+  }
+
   async function cancel() {
     if (!runId) return;
     setCancelling(true);
@@ -162,6 +178,8 @@ export function RunPage({ pathname }: { pathname: string }) {
     };
   }, [runId, retry]);
 
+  const scripted = run?.revision !== undefined;
+
   return (
     <WorkspaceShell currentRunId={runId ?? undefined}>
       {loading && <div className="state-card run-loading" role="status">Loading Build run…</div>}
@@ -182,7 +200,10 @@ export function RunPage({ pathname }: { pathname: string }) {
             <article className="assistant-message" aria-label="Software House response">
               <div className="assistant-heading"><span className="assistant-avatar"><Icon name="code" /></span><strong>Software House</strong><span className={`status status-${run.status}`}>{run.status.replaceAll("_", " ")}</span></div>
               <p className="sr-only" role="status">Build run status: {run.status.replaceAll("_", " ")}</p>
-              <p className="assistant-intro">{run.status === "waiting_for_clarification" ? "A few details will help me build the right app. Answer the questions below to continue." : run.status === "completed" ? "Your build is finished. Explore the generated files or open the app preview below." : ["failed", "cancelled", "interrupted"].includes(run.status) ? "This build has stopped. You can inspect the files generated so far and try opening a preview." : "Turning your idea into an app. Follow along as your agents work."}</p>
+              {scripted ? (
+                <p className="assistant-intro">{run.status === "completed" ? "Request approved. The demo is complete." :
+                  run.status === "cancelled" ? "Build cancelled." : "Review your request above, then approve it or cancel the build."}</p>
+              ) : <p className="assistant-intro">{run.status === "waiting_for_clarification" ? "A few details will help me build the right app. Answer the questions below to continue." : run.status === "completed" ? "Your build is finished. Explore the generated files or open the app preview below." : ["failed", "cancelled", "interrupted"].includes(run.status) ? "This build has stopped. You can inspect the files generated so far and try opening a preview." : "Turning your idea into an app. Follow along as your agents work."}</p>}
           <div className="response-content">
             <section className="panel progress-panel" aria-labelledby="progress-title">
               <div className="panel-heading"><h2 id="progress-title">Pipeline</h2></div>
@@ -199,6 +220,7 @@ export function RunPage({ pathname }: { pathname: string }) {
               )}
               {run.agents && run.agents.length > 0 && <div className="agent-progress"><h3>Coding agents</h3><ul className="stage-list">{run.agents.map((agent) => <li key={agent.name} className={`phase phase-${ACTIVE.has(run.status) ? agent.status : "idle"}`}><span className="stage-name">{agent.name}</span><span className="stage-status">{ACTIVE.has(run.status) && agent.status === "running" && <span className="activity-spinner" aria-hidden="true" />}{agent.status}</span></li>)}</ul></div>}
             </section>
+            {!scripted && <>
             <section className="panel files-panel" aria-labelledby="files-title">
               <div className="panel-heading"><h2 id="files-title">Written files</h2></div>
               {run.output_path && <><p className="output-path">{run.output_path}</p><button className="secondary-button" type="button" onClick={openOutput} disabled={outputPending}>{outputPending ? "Opening folder…" : "Open output folder"}</button></>}
@@ -220,22 +242,27 @@ export function RunPage({ pathname }: { pathname: string }) {
               </div>}
               {run.preview?.status === "running" && run.preview.url && <a className="text-link" href={run.preview.url} target="_blank" rel="noopener noreferrer">Open App preview</a>}
             </section>
+            </>}
           </div>
             </article>
-            <p className="conversation-meta">Build {run.run_id}</p>
+            <p className="conversation-meta">Build {run.run_id}{scripted && ` · Revision ${run.revision}`}</p>
           </div>
             <section className="chat-dock" aria-labelledby="controls-title">
               <h2 className="sr-only" id="controls-title">Build controls</h2>
-              {run.status === "waiting_for_clarification" && run.clarification ? (
+              {scripted ? (
+                run.decision_id && <button className="action-button" type="button" onClick={approve} disabled={approving || cancelling}>
+                  {approving ? "Approving…" : "Approve request"}
+                </button>
+              ) : run.status === "waiting_for_clarification" && run.clarification ? (
                 <ClarificationForm key={run.clarification.round} runId={run.run_id} clarification={run.clarification} onUpdate={setRun} />
               ) : (
                 <p className="muted">{run.status === "cancelling" ? "Cancellation requested. Waiting for the build to stop…" : run.status === "cancelled" ? "Build cancelled. Written files remain available in this conversation." : run.status === "interrupted" ? "Build interrupted. Written files remain available in this conversation." : ACTIVE.has(run.status) ? "The build is progressing. Questions appear here when needed." : "This Build run is no longer active."}</p>
               )}
               {actionError && <p className="error" role="alert">{actionError}</p>}
-              {["queued", "running", "waiting_for_clarification"].includes(run.status) && <button className="secondary-button" type="button" onClick={cancel} disabled={cancelling}>{cancelling ? "Cancelling…" : "Cancel build"}</button>}
+              {["queued", "running", "waiting_for_user", "waiting_for_clarification"].includes(run.status) && <button className="secondary-button" type="button" onClick={cancel} disabled={cancelling || approving}>{cancelling ? "Cancelling…" : "Cancel build"}</button>}
               {!ACTIVE.has(run.status) && <a className="new-conversation secondary-button" href="/"><Icon name="plus" width="16" height="16" /> Start a new build</a>}
             </section>
-          <p className="workspace-footnote">Generated apps can contain mistakes. Review the files and verification results.</p>
+          <p className="workspace-footnote">{scripted ? "Stopping the server loses unfinished progress." : "Generated apps can contain mistakes. Review the files and verification results."}</p>
         </>
       )}
     </WorkspaceShell>
