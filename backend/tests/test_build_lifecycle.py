@@ -31,7 +31,7 @@ def test_approval_is_bound_to_one_review(tmp_path):
         assert done["status"] == "completed"
         assert done["decision_id"] is None
         assert done["revision"] == run["revision"]
-        assert [step["status"] for step in done["stages"]] == ["completed", "completed"]
+        assert [step["status"] for step in done["stages"]] == ["completed"] * 4
         assert client.post(path + "/resume", json=answer).status_code == 409
         assert start(client)["run_id"] != run["run_id"]
 

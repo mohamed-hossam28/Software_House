@@ -167,6 +167,9 @@ def test_exported_browser_prompt_resume_and_refresh(tmp_path, factory, width, ou
                     action = "Approve request" if outcome == "completed" else "Cancel build"
                     page.get_by_role("button", name=action).click()
                 page.get_by_role("status", name="").filter(has_text=f"Build run status: {outcome}").wait_for(timeout=10000)
+                if factory is None and outcome == "completed":
+                    page.get_by_text("Requirements summary accepted").wait_for(timeout=10000)
+                    assert page.get_by_text("Orchestrator review").is_visible()
                 assert page.url == run_url
             finally:
                 browser.close()

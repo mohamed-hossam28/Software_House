@@ -19,11 +19,13 @@ Start Software House with one command:
 python -m backend.start
 ```
 
-The browser opens at `http://127.0.0.1:8000/`. Submit a prompt, review it, then approve or cancel. The scripted demo ends at approval, before code generation. Only one build can be active. Reopen the build from the sidebar or refresh its URL to resume while the server runs.
+The browser opens at `http://127.0.0.1:8000/`. Submit a prompt, review it, then approve or cancel. After approval the Orchestrator dispatches a simulated Requirements specialist. It echoes the approved request as a summary. The Orchestrator checks the return and checkpoints its decision. The demo ends before code generation. Only one build can be active. Reopen the build from the sidebar or refresh its URL to resume while the server runs.
 
 **Stopping the server loses unfinished progress and session history.** The demo keeps checkpoints in memory and leaves delivered files and existing SQLite records untouched. Run a single server process. Rebuild the frontend with `npm run build` in `frontend/` after frontend changes.
 
 Use `POST /api/runs` with `{"prompt":"Build a task tracker"}`, then inspect `GET /api/runs/{run_id}`. Send the returned `revision` and `decision_id` with `"approved": true` to `POST /api/runs/{run_id}/resume`, or use `POST /api/runs/{run_id}/cancel`. Stale and duplicate decisions return HTTP 409. A fresh server returns HTTP 404 for previous IDs.
+
+The run detail includes `stages`, the Orchestrator's `review` and the accepted `result`. Failed reviews expose a reason and no result. To exercise another scripted implementation, pass a `registry` mapping role names to `Specialist` registrations to `create_app`. Each entry declares capabilities, an entry point and Pydantic input and output schemas. The demo grants access to the approved prompt only.
 
 The existing durable pipeline is available by passing `graph_factory=build_graph` to `create_web_app`. The provider settings below apply to that pipeline.
 

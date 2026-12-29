@@ -46,6 +46,8 @@ export interface Preview {
 export interface BuildRun {
   revision?: number;
   decision_id?: string | null;
+  review?: { invocation_id: string; accepted: boolean; reason?: string } | null;
+  result?: { artifacts: Array<{ kind: "requirements_summary"; summary: string }> } | null;
   run_id: string;
   prompt: string;
   status: RunStatus;

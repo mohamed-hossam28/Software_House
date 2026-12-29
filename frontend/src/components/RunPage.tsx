@@ -201,8 +201,15 @@ export function RunPage({ pathname }: { pathname: string }) {
               <div className="assistant-heading"><span className="assistant-avatar"><Icon name="code" /></span><strong>Software House</strong><span className={`status status-${run.status}`}>{run.status.replaceAll("_", " ")}</span></div>
               <p className="sr-only" role="status">Build run status: {run.status.replaceAll("_", " ")}</p>
               {scripted ? (
-                <p className="assistant-intro">{run.status === "completed" ? "Request approved. The demo is complete." :
-                  run.status === "cancelled" ? "Build cancelled." : "Review your request above, then approve it or cancel the build."}</p>
+                <div className="assistant-intro">
+                  {run.review?.accepted && run.result && <>
+                    <strong>Requirements summary accepted</strong>
+                    {run.result.artifacts.map((artifact, index) => <p key={index}>{artifact.summary}</p>)}
+                  </>}
+                  {run.status === "failed" && <p role="alert">Build stopped. {run.review?.reason}</p>}
+                  {run.status === "cancelled" && "Build cancelled."}
+                  {run.status === "waiting_for_user" && "Review your request above, then approve it or cancel the build."}
+                </div>
               ) : <p className="assistant-intro">{run.status === "waiting_for_clarification" ? "A few details will help me build the right app. Answer the questions below to continue." : run.status === "completed" ? "Your build is finished. Explore the generated files or open the app preview below." : ["failed", "cancelled", "interrupted"].includes(run.status) ? "This build has stopped. You can inspect the files generated so far and try opening a preview." : "Turning your idea into an app. Follow along as your agents work."}</p>}
           <div className="response-content">
             <section className="panel progress-panel" aria-labelledby="progress-title">

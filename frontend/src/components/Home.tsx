@@ -37,7 +37,7 @@ export function Home({ navigate = (path) => window.location.assign(path) }: { na
       <span className="welcome-icon"><Icon name="code" width="30" height="30" /></span>
       <p className="welcome-kicker">Local approval demo</p>
       <h1 id="page-title">What would you like to build?</h1>
-      <p className="lede">Review and approve your request in a scripted build. This demo stops before code generation.</p>
+      <p className="lede">Approve your request to see a simulated Requirements specialist summarize it. This demo stops before code generation.</p>
       <div className="suggestion-list" aria-label="Ideas to get started">
         {suggestions.map((suggestion) => <button key={suggestion.title} className="suggestion" type="button" onClick={() => { setPrompt(suggestion.prompt); input.current?.focus(); }}>
           <span>{suggestion.title}</span><small>{suggestion.detail}</small>
