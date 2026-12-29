@@ -1,4 +1,5 @@
 export type RunStatus =
+  | "waiting_for_user"
   | "queued"
   | "running"
   | "waiting_for_clarification"
@@ -43,6 +44,8 @@ export interface Preview {
 }
 
 export interface BuildRun {
+  revision?: number;
+  decision_id?: string | null;
   run_id: string;
   prompt: string;
   status: RunStatus;
@@ -100,6 +103,12 @@ export const api = {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ round, answers }),
+    }),
+  approve: (runId: string, revision: number, decisionId: string): Promise<BuildRun> =>
+    request(`/api/runs/${encodeURIComponent(runId)}/resume`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ revision, decision_id: decisionId, approved: true }),
     }),
   cancelRun: (runId: string): Promise<BuildRun> =>
     request(`/api/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" }),

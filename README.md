@@ -19,7 +19,13 @@ Start Software House with one command:
 python -m backend.start
 ```
 
-The terminal keeps server and Build run logs visible. Once the server responds, the default browser opens `http://127.0.0.1:8000/`. Submit the prompt and answer clarification questions in that browser. The same FastAPI process serves the exported Next.js interface and `/api` routes. A passing Build run starts a verified App preview in another browser tab. Stop the server with Ctrl+C; its shutdown stops the preview. Rebuild the frontend with `cd frontend; npm run build` after frontend changes.
+The browser opens at `http://127.0.0.1:8000/`. Submit a prompt, review it, then approve or cancel. The scripted demo ends at approval, before code generation. Only one build can be active. Reopen the build from the sidebar or refresh its URL to resume while the server runs.
+
+**Stopping the server loses unfinished progress and session history.** The demo keeps checkpoints in memory and leaves delivered files and existing SQLite records untouched. Run a single server process. Rebuild the frontend with `npm run build` in `frontend/` after frontend changes.
+
+Use `POST /api/runs` with `{"prompt":"Build a task tracker"}`, then inspect `GET /api/runs/{run_id}`. Send the returned `revision` and `decision_id` with `"approved": true` to `POST /api/runs/{run_id}/resume`, or use `POST /api/runs/{run_id}/cancel`. Stale and duplicate decisions return HTTP 409. A fresh server returns HTTP 404 for previous IDs.
+
+The existing durable pipeline is available by passing `graph_factory=build_graph` to `create_web_app`. The provider settings below apply to that pipeline.
 
 ## Codex provider
 

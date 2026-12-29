@@ -1,4 +1,4 @@
-"""Durable, single-flight Build runs exposed through FastAPI."""
+"""Single-flight Build runs exposed through FastAPI."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
 
+from backend.builds import BuildManager, Decision
 from backend.core.state import ProjectState, ProjectStatus
 from backend.core.workspace import Workspace
 from backend.core.runtime import RunSpec, default_app_runner
@@ -359,14 +360,19 @@ def _open_folder(path: Path) -> None:
         subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(path)])
 
 
-def create_app(root: Path | None = None, graph_factory=build_graph, **manager_options) -> FastAPI:
-    manager = RunManager(root or Path(__file__).resolve().parent.parent / "run_data", graph_factory, **manager_options)
+def create_app(root: Path | None = None, graph_factory=None, **manager_options) -> FastAPI:
+    if graph_factory is None:
+        manager = BuildManager(**manager_options)
+    else:
+        manager = RunManager(root or Path(__file__).resolve().parent.parent / "run_data", graph_factory, **manager_options)
+
     @asynccontextmanager
     async def lifespan(app):
         try:
             yield
         finally:
-            manager.close()
+            if isinstance(manager, RunManager):
+                manager.close()
 
     app = FastAPI(lifespan=lifespan)
     app.state.run_manager = manager
@@ -383,13 +389,20 @@ def create_app(root: Path | None = None, graph_factory=build_graph, **manager_op
     def get_run(run_id: str):
         return manager.detail(run_id)
 
-    @app.post("/api/runs/{run_id}/clarification")
-    def answer_run(run_id: str, request: AnswersRequest):
-        return manager.answer(run_id, request)
-
     @app.post("/api/runs/{run_id}/cancel")
     def cancel_run(run_id: str):
         return manager.cancel(run_id)
+
+    if isinstance(manager, BuildManager):
+        @app.post("/api/runs/{run_id}/resume")
+        def resume_run(run_id: str, request: Decision):
+            return manager.resume(run_id, request)
+
+        return app
+
+    @app.post("/api/runs/{run_id}/clarification")
+    def answer_run(run_id: str, request: AnswersRequest):
+        return manager.answer(run_id, request)
 
     @app.post("/api/runs/{run_id}/preview")
     def start_preview(run_id: str):
